@@ -251,7 +251,6 @@ final class RouteModel: ObservableObject {
     }
 }
 
-}
 
 /// 現在地を1回だけ取る（使うときだけ許可を求める）
 @MainActor
