@@ -155,7 +155,9 @@ jobs:
             APP_BUNDLE_ID="$BUNDLE_ID" \
             CODE_SIGN_STYLE=Automatic \
             CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
-            archive 2>&1 | tee archive.log
+            archive > archive.log 2>&1 || { .github/scripts/safe_log.sh archive.log; exit 1; }
+          # 公開リポジトリなので、ログは全部は出さず、結果だけを名前やIDを伏せて出す
+          .github/scripts/safe_log.sh archive.log
 
       - name: TestFlight にアップロード
         run: |
@@ -180,16 +182,7 @@ jobs:
             -allowProvisioningUpdates \
             -authenticationKeyPath "$ASC_KEY_PATH" \
             -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID" 2>&1 | tee export.log
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" > export.log 2>&1 || { .github/scripts/safe_log.sh export.log; exit 1; }
+          .github/scripts/safe_log.sh export.log
           echo "## TestFlight" >> "$GITHUB_STEP_SUMMARY"
           echo "ビルド番号 ${{ github.run_number }} をアップロードしました。処理が終わると TestFlight に出ます。" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: ログを保存
-        if: always()
-        uses: actions/upload-artifact@v5
-        with:
-          name: testflight-logs
-          path: |
-            archive.log
-            export.log
-          retention-days: 7
