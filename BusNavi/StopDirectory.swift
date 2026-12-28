@@ -46,6 +46,7 @@ final class StopDirectory: ObservableObject {
         async let e = StopListHarvester().enoden()
         let kana = await k
         let eno = await e
+        writeLog("停留所", "一覧を作りました: 神奈中 \(kana.count)件・江ノ電 \(eno.count)件")
 
         guard !kana.isEmpty || !eno.isEmpty else {
             message = "停留所の一覧を取れませんでした。通信のよいところでもう一度試してください"

@@ -24,7 +24,10 @@ final class BoardModel: ObservableObject {
     static func key(_ t: Trip, _ c: Company) -> String { "\(t.id.uuidString)-\(c.rawValue)" }
 
     private struct Job: Sendable { let trip: Trip; let company: Company; let url: URL }
-    private struct Result: Sendable { let key: String; let text: String?; let found: [Approach] }
+    private struct Result: Sendable {
+        let key: String; let text: String?; let found: [Approach]
+        var label = ""; var seconds: Double = 0; var error: String? = nil
+    }
 
     func refresh(_ trips: [Trip]) async {
         guard !loading else { return }
@@ -35,6 +38,7 @@ final class BoardModel: ObservableObject {
             lastSeconds = Date().timeIntervalSince(started)
         }
         let jobs = trips.flatMap { t in t.companies.compactMap { c in t.url(for: c).map { Job(trip: t, company: c, url: $0) } } }
+        writeLog("読込", "\(trips.count)区間・\(jobs.count)件を読みに行きます")
         var fresh: [String: [Approach]] = [:]
         var probs: [String: String] = [:]
 
@@ -44,6 +48,7 @@ final class BoardModel: ObservableObject {
                 group.addTask { await Self.load(j) }
             }
             for await r in group {
+                writeLog("読込", String(format: "%@: %.1f秒、%@", r.label, r.seconds, r.text == nil ? "読めませんでした（\(r.error ?? "?")）" : "バス\(r.found.count)台"))
                 if let text = r.text { rawTexts[r.key] = text }
                 fresh[r.key] = r.found
                 if r.text == nil {
@@ -65,6 +70,7 @@ final class BoardModel: ObservableObject {
         let ids = Set(trips.map(\.id))
         approaches.removeAll { !ids.contains($0.tripID) }
         updatedAt = Date()
+        writeLog("読込", String(format: "読み終わり: %.1f秒、表示 %d台", Date().timeIntervalSince(started), approaches.count))
         if let data = try? JSONEncoder().encode(approaches) {
             UserDefaults.standard.set(data, forKey: cacheKey)
             UserDefaults.standard.set(updatedAt, forKey: cacheTimeKey)
@@ -81,6 +87,14 @@ final class BoardModel: ObservableObject {
     }
 
     private static func load(_ j: Job) async -> Result {
+        let t0 = Date()
+        var r = await loadRaw(j)
+        r.label = "\(j.trip.title)（\(j.company.label)）"
+        r.seconds = Date().timeIntervalSince(t0)
+        return r
+    }
+
+    private static func loadRaw(_ j: Job) async -> Result {
         let k = key(j.trip, j.company)
         do {
             switch j.company {
@@ -108,10 +122,34 @@ final class BoardModel: ObservableObject {
                 return Result(key: k, text: text, found: ApproachParser.parseEnoden(text, trip: j.trip))
             }
         } catch {
-            return Result(key: k, text: nil, found: [])
+            return Result(key: k, text: nil, found: [], error: error.localizedDescription)
         }
     }
 }
+
+// MARK: - 見た目の決まりごと
+
+extension Company {
+    /// 会社の色（江ノ電は緑、神奈中はオレンジ）
+    var color: Color {
+        self == .enoden ? Color(red: 0.05, green: 0.58, blue: 0.38) : Color(red: 0.93, green: 0.47, blue: 0.08)
+    }
+}
+
+extension Approach {
+    /// 急ぐ度合いで色を変える（3分以内は赤、8分以内はオレンジ）
+    var urgencyColor: Color {
+        guard let m = minutesLeft() else { return .secondary }
+        if soon || m <= 3 { return .red }
+        if m <= 8 { return .orange }
+        return .primary
+    }
+    var isSoon: Bool { soon || minutesLeft() == 0 }
+}
+
+private func hm(_ d: Date?) -> String { d?.formatted(date: .omitted, time: .shortened) ?? "--:--" }
+
+// MARK: - いちばん上の画面
 
 struct ContentView: View {
     @EnvironmentObject var store: TripStore
@@ -120,8 +158,8 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var showAdd = false
     @State private var showDest = false
-    @State private var showDebug = false
-    @State private var filter: UUID? = nil   // nil = まとめて
+    @State private var showTrips = false
+    @State private var filter: UUID? = nil   // nil = すべて
     private let timer = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
 
     private var shown: [Approach] {
@@ -130,81 +168,41 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                if store.trips.count > 1 {
-                    Section {
-                        Picker("表示", selection: $filter) {
-                            Text("まとめて").tag(UUID?.none)
-                            ForEach(store.trips) { t in Text(t.from).tag(UUID?.some(t.id)) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if store.trips.isEmpty {
+                        EmptyTripsCard(onAdd: { showAdd = true }, onDest: { showDest = true })
+                    } else {
+                        if store.trips.count > 1 {
+                            TripChips(trips: store.trips, filter: $filter)
                         }
-                        .pickerStyle(.segmented)
+                        BoardSection(approaches: shown, loading: board.loading)
+                        NoticeCard(trips: store.trips, problems: board.problems, filter: filter)
+                        UpdatedLine(updatedAt: board.updatedAt, seconds: board.lastSeconds, loading: board.loading)
                     }
                 }
-                Section {
-                    if shown.isEmpty {
-                        Text(board.loading ? "読み込み中…" : "いま来るバスは見つかりません")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(shown.prefix(12)) { a in
-                        ApproachRow(a: a, showFrom: filter == nil)
-                    }
-                } header: {
-                    HStack {
-                        if let t = board.updatedAt {
-                            Text("\(t.formatted(date: .omitted, time: .shortened)) 更新")
-                        }
-                        if !board.loading, let sec = board.lastSeconds {
-                            Text(String(format: "（%.1f秒）", sec))
-                        }
-                        if board.loading { ProgressView().controlSize(.mini) }
-                    }
-                }
-                Section("登録した区間") {
-                    ForEach(store.trips) { t in
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 0) {
-                                    Text(t.title)
-                                    if let d = t.destination {
-                                        Text("→ \(d)" + (t.walkMinutes.map { "（歩いて\($0)分）" } ?? ""))
-                                            .font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }
-                                Spacer()
-                                Menu {
-                                    Button { store.flip(t) } label: { Label("乗る所と降りる所を入れ替える", systemImage: "arrow.left.arrow.right") }
-                                    Button { store.addReverse(t) } label: { Label("帰り（逆向き）も追加", systemImage: "arrow.uturn.backward") }
-                                } label: { Image(systemName: "arrow.left.arrow.right.circle") }
-                                .buttonStyle(.borderless)
-                            }
-                            Text(t.companies.map(\.label).joined(separator: "・")).font(.caption).foregroundStyle(.secondary)
-                            ForEach(t.companies) { c in
-                                if let p = board.problems[BoardModel.key(t, c)] {
-                                    Text("\(c.label): \(p)").font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                    }
-                    .onDelete { store.remove(at: $0) }
-                    .onMove { store.move(from: $0, to: $1) }
-                    Button { showAdd = true } label: { Label("区間を追加", systemImage: "plus") }
-                    Button { showDest = true } label: { Label("目的地から探す", systemImage: "mappin.and.ellipse") }
-                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 24)
             }
+            .background(Color(.systemGroupedBackground))
             .refreshable { await board.refresh(store.trips) }
             .navigationTitle("バスあと何分")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { showTrips = true } label: { Image(systemName: "list.bullet") }
+                        .accessibilityLabel("登録した区間")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button("区間を追加") { showAdd = true }
-                        Button("目的地から探す") { showDest = true }
-                        Button("読み取った文字を見る") { showDebug = true }
-                    } label: { Image(systemName: "ellipsis.circle") }
+                    // メニューにすると、シートを閉じたあとにボタンが消えることがあるので、ふつうのボタンにする
+                    Button { showDest = true } label: { Image(systemName: "plus.magnifyingglass").font(.title3) }
+                        .accessibilityLabel("探して追加")
                 }
             }
             .sheet(isPresented: $showDest) { DestinationSearchView().environmentObject(store).environmentObject(directory) }
             .sheet(isPresented: $showAdd) { AddTripView().environmentObject(store).environmentObject(directory) }
-            .sheet(isPresented: $showDebug) { DebugView(board: board).environmentObject(store) }
+            .sheet(isPresented: $showTrips) {
+                TripsView(board: board).environmentObject(store).environmentObject(directory)
+            }
             .task { await board.refresh(store.trips) }
             .onReceive(timer) { _ in
                 guard scenePhase == .active else { return }
@@ -213,65 +211,193 @@ struct ContentView: View {
             .onChange(of: scenePhase) { _, p in
                 if p == .active { Task { await board.refresh(store.trips) } }
             }
-            .onChange(of: store.trips) { _, new in Task { await board.refresh(new) } }
+            .onChange(of: store.trips) { _, new in
+                if let f = filter, !new.contains(where: { $0.id == f }) { filter = nil }
+                Task { await board.refresh(new) }
+            }
         }
     }
 }
 
-struct ApproachRow: View {
-    let a: Approach
-    let showFrom: Bool
-    private func hm(_ d: Date?) -> String { d?.formatted(date: .omitted, time: .shortened) ?? "--:--" }
+/// 区間で絞り込むボタンの列
+struct TripChips: View {
+    let trips: [Trip]
+    @Binding var filter: UUID?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                // バスの行き先（終点）をいちばん大きく
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(a.company.label)
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(a.company == .enoden ? Color.green.opacity(0.25) : Color.orange.opacity(0.25))
-                            .clipShape(Capsule())
-                        if let r = a.route { Text(r).font(.caption.bold()) }
-                    }
-                    Text("\(a.destination ?? "?")行き")
-                        .font(.headline)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                chip("すべて", selected: filter == nil) { filter = nil }
+                ForEach(trips) { t in
+                    chip(t.title, selected: filter == t.id) { filter = t.id }
                 }
-                Spacer()
-                Group {
-                    if a.soon || a.minutesLeft() == 0 {
-                        Text("まもなく")
-                    } else if let m = a.minutesLeft() {
-                        Text("あと\(m)分")
-                    } else {
-                        Text("—")
-                    }
-                }
-                .font(.title2.monospacedDigit().bold())
             }
-            PositionView(a: a)
-            // 乗る停留所 → 降りる停留所 と時刻
-            HStack(spacing: 6) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("乗る").font(.caption2).foregroundStyle(.secondary)
-                    Text(a.from).font(.subheadline.bold())
-                    Text("\(hm(a.departAt))発").font(.caption.monospacedDigit())
-                }
-                Image(systemName: "arrow.right").foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("降りる").font(.caption2).foregroundStyle(.secondary)
-                    Text(a.to).font(.subheadline.bold())
-                    Text("\(hm(a.arriveAt))着").font(.caption.monospacedDigit())
-                }
-                Spacer()
-                if let late = a.delayMinutes, late > 0 {
-                    Text("\(late)分遅れ").font(.caption).foregroundStyle(.red)
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func chip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(selected ? .semibold : .regular))
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .foregroundStyle(selected ? Color.white : Color.primary)
+                .background(Capsule().fill(selected ? Color.accentColor : Color(.secondarySystemGroupedBackground)))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// 次のバスを大きく、そのあとを小さく並べる
+struct BoardSection: View {
+    let approaches: [Approach]
+    let loading: Bool
+
+    var body: some View {
+        // 1分ごとに「あと何分」を描き直す
+        TimelineView(.periodic(from: .now, by: 30)) { _ in
+            VStack(alignment: .leading, spacing: 10) {
+                if let first = approaches.first {
+                    NextBusCard(a: first)
+                    let rest = Array(approaches.dropFirst().prefix(11))
+                    if !rest.isEmpty {
+                        Text("このあと")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 6).padding(.leading, 4)
+                        VStack(spacing: 0) {
+                            ForEach(Array(rest.enumerated()), id: \.element.id) { i, a in
+                                if i > 0 { Divider().padding(.leading, 84) }
+                                BusRow(a: a)
+                            }
+                        }
+                        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+                    }
+                } else {
+                    PlaceholderCard(loading: loading)
                 }
             }
         }
-        .padding(.vertical, 4)
+    }
+}
+
+/// 会社名の小さな札
+struct CompanyBadge: View {
+    let company: Company
+    var body: some View {
+        Text(company.label)
+            .font(.caption2.weight(.bold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(Capsule().fill(company.color))
+    }
+}
+
+/// 「あと○分」の数字
+struct Countdown: View {
+    let a: Approach
+    var size: CGFloat
+
+    var body: some View {
+        if a.isSoon {
+            Text("まもなく")
+                .font(.system(size: size * 0.5, weight: .bold, design: .rounded))
+                .foregroundStyle(.red)
+        } else if let m = a.minutesLeft() {
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text("\(m)")
+                    .font(.system(size: size, weight: .bold, design: .rounded).monospacedDigit())
+                Text("分")
+                    .font(.system(size: size * 0.4, weight: .semibold, design: .rounded))
+            }
+            .foregroundStyle(a.urgencyColor)
+        } else {
+            Text("—").font(.system(size: size * 0.6, weight: .bold, design: .rounded)).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// 次に来るバス
+struct NextBusCard: View {
+    let a: Approach
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                CompanyBadge(company: a.company)
+                if let r = a.route { Text(r).font(.subheadline.weight(.semibold)) }
+                Spacer()
+                if let late = a.delayMinutes, late > 0 {
+                    Label("\(late)分遅れ", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.semibold)).foregroundStyle(.red)
+                }
+            }
+            HStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("次のバス").font(.caption).foregroundStyle(.secondary)
+                    Text("\(a.destination ?? "?")行き")
+                        .font(.title3.weight(.bold))
+                        .lineLimit(2).minimumScaleFactor(0.8)
+                }
+                Spacer(minLength: 8)
+                Countdown(a: a, size: 52)
+            }
+            StopLine(a: a)
+            Divider()
+            PositionView(a: a)
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+        .overlay(alignment: .leading) {
+            UnevenRoundedRectangle(topLeadingRadius: 20, bottomLeadingRadius: 20, style: .continuous)
+                .fill(a.company.color).frame(width: 6)
+        }
+    }
+}
+
+/// 乗る停留所 → 降りる停留所 と時刻
+struct StopLine: View {
+    let a: Approach
+    var body: some View {
+        HStack(spacing: 10) {
+            stop("乗る", a.from, "\(hm(a.departAt))発")
+            Image(systemName: "arrow.right").font(.footnote.weight(.bold)).foregroundStyle(.tertiary)
+            stop("降りる", a.to, "\(hm(a.arriveAt))着")
+            Spacer(minLength: 0)
+        }
+    }
+    private func stop(_ label: String, _ name: String, _ time: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label).font(.caption2).foregroundStyle(.secondary)
+            Text(name).font(.subheadline.weight(.semibold)).lineLimit(1)
+            Text(time).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// そのあとのバス（1行）
+struct BusRow: View {
+    let a: Approach
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Countdown(a: a, size: 30)
+                .frame(width: 64, alignment: .trailing)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    CompanyBadge(company: a.company)
+                    if let r = a.route { Text(r).font(.caption.weight(.semibold)) }
+                    if let late = a.delayMinutes, late > 0 {
+                        Text("\(late)分遅れ").font(.caption2.weight(.semibold)).foregroundStyle(.red)
+                    }
+                }
+                Text("\(a.destination ?? "?")行き").font(.headline).lineLimit(1)
+                Text("\(a.from) \(hm(a.departAt))発 → \(a.to) \(hm(a.arriveAt))着")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                Text(PositionView.summary(a)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
     }
 }
 
@@ -280,45 +406,252 @@ struct PositionView: View {
     let a: Approach
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
-                Image(systemName: "bus.fill").foregroundStyle(a.company == .enoden ? .green : .orange)
-                Text(summary).font(.subheadline)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "bus.fill").foregroundStyle(a.company.color)
+                Text(Self.summary(a)).font(.subheadline)
             }
-            // 神奈中: 手前の停留所を並べて、バスのいる所を目立たせる
+            // 神奈中: 手前の停留所を線でつないで、バスのいる所を目立たせる
             if let stops = a.nearStops, stops.count > 1 {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach(Array(stops.enumerated()), id: \.offset) { i, name in
-                            if i > 0 { Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary) }
-                            let here = a.position == name && a.stopsAway == stops.count - 1 - i
-                            let mine = i == stops.count - 1
-                            HStack(spacing: 2) {
-                                if here { Image(systemName: "bus.fill") }
-                                Text(name)
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(alignment: .top, spacing: 0) {
+                            ForEach(Array(stops.enumerated()), id: \.offset) { i, name in
+                                StopDot(name: name,
+                                        here: a.position == name && a.stopsAway == stops.count - 1 - i,
+                                        mine: i == stops.count - 1,
+                                        first: i == 0,
+                                        color: a.company.color)
+                                .id(i)
                             }
-                            .font(.caption2.weight(here || mine ? .bold : .regular))
-                            .padding(.horizontal, 5).padding(.vertical, 2)
-                            .background(here ? Color.orange.opacity(0.3) : (mine ? Color.blue.opacity(0.15) : Color.secondary.opacity(0.1)))
-                            .clipShape(Capsule())
                         }
                     }
+                    .onAppear { proxy.scrollTo(stops.count - 1, anchor: .trailing) }
                 }
             }
         }
     }
 
-    private var summary: String {
+    static func summary(_ a: Approach) -> String {
         if a.notDeparted == true {
             if let w = a.waitingAt { return "まだ始発の\(w)を出ていません" }
             return "まだ始発を出ていません"
         }
         if let n = a.stopsAway {
-            if n == 0 { return "\(a.from)に到着しそう" }
-            if let p = a.position { return "\(p)にいます（\(a.from)まであと\(n)停留所）" }
+            if n == 0 { return "\(a.from)にもうすぐ着きます" }
+            if let p = a.position { return "いま\(p)（あと\(n)停留所）" }
             return "\(a.from)まであと\(n)停留所"
         }
         return "どの停留所にいるかは分かりません"
+    }
+}
+
+/// 停留所の点と線
+struct StopDot: View {
+    let name: String
+    let here: Bool
+    let mine: Bool
+    let first: Bool
+    let color: Color
+
+    var body: some View {
+        VStack(spacing: 4) {
+            ZStack {
+                Rectangle().fill(Color.secondary.opacity(0.3)).frame(height: 2)
+                    .padding(.leading, first ? 36 : 0)
+                if here {
+                    Image(systemName: "bus.fill")
+                        .font(.caption2).foregroundStyle(.white)
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(color))
+                } else {
+                    Circle()
+                        .fill(mine ? Color.accentColor : Color(.systemBackground))
+                        .overlay(Circle().stroke(mine ? Color.accentColor : Color.secondary.opacity(0.5), lineWidth: 2))
+                        .frame(width: 12, height: 12)
+                }
+            }
+            .frame(width: 72, height: 22)
+            Text(name)
+                .font(.caption2.weight(here || mine ? .bold : .regular))
+                .foregroundStyle(here || mine ? Color.primary : Color.secondary)
+                .lineLimit(2).multilineTextAlignment(.center)
+                .frame(width: 68)
+        }
+    }
+}
+
+/// バスがないとき・読み込み中
+struct PlaceholderCard: View {
+    let loading: Bool
+    var body: some View {
+        VStack(spacing: 10) {
+            if loading {
+                ProgressView()
+                Text("読み込み中…").foregroundStyle(.secondary)
+            } else {
+                Image(systemName: "moon.zzz").font(.largeTitle).foregroundStyle(.secondary)
+                Text("いま来るバスは見つかりません").foregroundStyle(.secondary)
+                Text("下に引っぱると読み直します").font(.caption).foregroundStyle(.tertiary)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 36)
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+    }
+}
+
+/// 区間がまだないとき
+struct EmptyTripsCard: View {
+    let onAdd: () -> Void
+    let onDest: () -> Void
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "bus.doubledecker").font(.system(size: 44)).foregroundStyle(Color.accentColor)
+            Text("よく乗る区間を登録しましょう").font(.headline)
+            Text("江ノ電バスと神奈中バスの「あと何分」を、まとめてここに出します。")
+                .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Button(action: onAdd) {
+                Label("停留所から区間を追加", systemImage: "plus").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent).controlSize(.large)
+            Button(action: onDest) {
+                Label("目的地から探す", systemImage: "mappin.and.ellipse").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered).controlSize(.large)
+        }
+        .padding(20)
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+        .padding(.top, 20)
+    }
+}
+
+/// 読めなかった区間や、バスのない区間のお知らせ
+struct NoticeCard: View {
+    let trips: [Trip]
+    let problems: [String: String]
+    let filter: UUID?
+
+    private var lines: [String] {
+        trips.filter { filter == nil || $0.id == filter }.flatMap { t in
+            t.companies.compactMap { c in
+                problems[BoardModel.key(t, c)].map { "\(t.title)（\(c.label)）: \($0)" }
+            }
+        }
+    }
+
+    var body: some View {
+        if !lines.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(lines, id: \.self) { l in
+                    Label(l, systemImage: "info.circle")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(.secondarySystemGroupedBackground).opacity(0.6)))
+        }
+    }
+}
+
+/// いつ読んだか
+struct UpdatedLine: View {
+    let updatedAt: Date?
+    let seconds: Double?
+    let loading: Bool
+    var body: some View {
+        HStack(spacing: 6) {
+            if loading { ProgressView().controlSize(.mini) }
+            if let t = updatedAt {
+                Text("\(hm(t)) に更新" + ((!loading && seconds != nil) ? String(format: "（%.1f秒）", seconds!) : ""))
+            }
+            Spacer()
+            Text("1分ごとに読み直します")
+        }
+        .font(.caption2).foregroundStyle(.tertiary)
+        .padding(.horizontal, 4)
+    }
+}
+
+// MARK: - 登録した区間
+
+struct TripsView: View {
+    @ObservedObject var board: BoardModel
+    @EnvironmentObject var store: TripStore
+    @EnvironmentObject var directory: StopDirectory
+    @Environment(\.dismiss) private var dismiss
+    @State private var showAdd = false
+    @State private var showDest = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(store.trips) { t in
+                        TripRow(trip: t)
+                            .swipeActions(edge: .leading) {
+                                Button { store.flip(t) } label: { Label("入れ替え", systemImage: "arrow.left.arrow.right") }.tint(.blue)
+                            }
+                            .contextMenu {
+                                Button { store.flip(t) } label: { Label("乗る所と降りる所を入れ替える", systemImage: "arrow.left.arrow.right") }
+                                Button { store.addReverse(t) } label: { Label("帰り（逆向き）も追加", systemImage: "arrow.uturn.backward") }
+                            }
+                    }
+                    .onDelete { store.remove(at: $0) }
+                    .onMove { store.move(from: $0, to: $1) }
+                } footer: {
+                    if !store.trips.isEmpty {
+                        Text("右になぞると入れ替え、左になぞると削除、長押しで帰りの区間を足せます。")
+                    }
+                }
+                Section {
+                    Button { showAdd = true } label: { Label("停留所から区間を追加", systemImage: "plus") }
+                    Button { showDest = true } label: { Label("目的地から探す", systemImage: "mappin.and.ellipse") }
+                }
+                Section {
+                    NavigationLink { LogView() } label: {
+                        Label("記録（ログ）を見る", systemImage: "list.bullet.rectangle")
+                    }
+                    NavigationLink { DebugView(board: board) } label: {
+                        Label("読み取った文字を見る", systemImage: "doc.text.magnifyingglass")
+                    }
+                } header: {
+                    Text("デバッグ")
+                } footer: {
+                    Text("うまく出ないときの手がかりです。記録はコピーやファイルで送れます。")
+                }
+            }
+            .navigationTitle("登録した区間")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { EditButton() }
+                ToolbarItem(placement: .topBarTrailing) { Button("閉じる") { dismiss() } }
+            }
+            .sheet(isPresented: $showDest) { DestinationSearchView().environmentObject(store).environmentObject(directory) }
+            .sheet(isPresented: $showAdd) { AddTripView().environmentObject(store).environmentObject(directory) }
+        }
+    }
+}
+
+struct TripRow: View {
+    let trip: Trip
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(trip.from).font(.body.weight(.semibold))
+                Image(systemName: "arrow.right").font(.caption.weight(.bold)).foregroundStyle(.tertiary)
+                Text(trip.to).font(.body.weight(.semibold))
+            }
+            HStack(spacing: 6) {
+                ForEach(trip.companies) { c in CompanyBadge(company: c) }
+                if let d = trip.destination {
+                    Text("\(d)まで" + (trip.walkMinutes.map { "・歩いて\($0)分" } ?? ""))
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 
@@ -326,19 +659,17 @@ struct DebugView: View {
     @ObservedObject var board: BoardModel
     @EnvironmentObject var store: TripStore
     var body: some View {
-        NavigationStack {
-            List {
-                ForEach(store.trips) { t in
-                    ForEach(t.companies) { c in
-                        Section("\(t.title)（\(c.label)）") {
-                            Text(board.rawTexts[BoardModel.key(t, c)] ?? "まだ読んでいません")
-                                .font(.caption2.monospaced())
-                                .textSelection(.enabled)
-                        }
+        List {
+            ForEach(store.trips) { t in
+                ForEach(t.companies) { c in
+                    Section("\(t.title)（\(c.label)）") {
+                        Text(board.rawTexts[BoardModel.key(t, c)] ?? "まだ読んでいません")
+                            .font(.caption2.monospaced())
+                            .textSelection(.enabled)
                     }
                 }
             }
-            .navigationTitle("読み取った文字")
         }
+        .navigationTitle("読み取った文字")
     }
 }

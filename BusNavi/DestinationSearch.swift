@@ -2,26 +2,42 @@ import SwiftUI
 import MapKit
 import CoreLocation
 
-/// 目的地（店・施設・住所など）から、近くの停留所と直通のバスを探す
-@MainActor
-final class DestinationModel: NSObject, ObservableObject, MKLocalSearchCompleterDelegate {
-    struct Plan: Identifiable {
-        let id = UUID()
-        var stop: StopRef
-        var straightMeters: Double
-        var walkMinutes: Int?
-        var walkMeters: Double?
-        var status: [Company: String] = [:]
-        var next: Approach?
-        var hasBus: Bool { next != nil }
+// MARK: - 出発地・目的地
+
+/// 出発地や目的地に選べるもの: 現在地、地図の場所（店・施設・住所）、バス停
+struct RoutePoint: Equatable {
+    enum Kind: Equatable { case here, place, stop }
+    var kind: Kind
+    var title: String
+    var coordinate: CLLocationCoordinate2D?
+    var stop: StopRef?
+
+    static func == (a: RoutePoint, b: RoutePoint) -> Bool {
+        a.kind == b.kind && a.title == b.title && a.stop == b.stop
+            && a.coordinate?.latitude == b.coordinate?.latitude && a.coordinate?.longitude == b.coordinate?.longitude
     }
+    var icon: String {
+        switch kind {
+        case .here: return "location.fill"
+        case .place: return "mappin.circle.fill"
+        case .stop: return "bus.fill"
+        }
+    }
+}
 
+/// 歩いて行ける停留所
+struct NearStop: Identifiable, Hashable {
+    var stop: StopRef
+    var walkMinutes: Int      // 歩く時間（バス停そのものを選んだときは0）
+    var meters: Double
+    var estimated: Bool       // 地図の徒歩ルートが取れず、直線の距離から見積もった
+    var id: String { stop.id }
+}
+
+/// 地図の場所の候補（打つたびに出す）
+@MainActor
+final class PlaceCompleter: NSObject, ObservableObject, MKLocalSearchCompleterDelegate {
     @Published var completions: [MKLocalSearchCompletion] = []
-    @Published var destination: MKMapItem?
-    @Published var plans: [Plan] = []
-    @Published var working = false
-    @Published var note: String?
-
     private let completer = MKLocalSearchCompleter()
 
     override init() {
@@ -32,101 +48,167 @@ final class DestinationModel: NSObject, ObservableObject, MKLocalSearchCompleter
         completer.region = MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 35.37, longitude: 139.53),
                                               latitudinalMeters: 60_000, longitudinalMeters: 60_000)
     }
-
     func type(_ q: String) {
         if q.isEmpty { completions = []; return }
         completer.queryFragment = q
     }
     nonisolated func completerDidUpdateResults(_ c: MKLocalSearchCompleter) {
         let r = c.results
-        Task { @MainActor in self.completions = Array(r.prefix(12)) }
+        Task { @MainActor in self.completions = Array(r.prefix(6)) }
     }
-    nonisolated func completer(_ c: MKLocalSearchCompleter, didFailWithError error: Error) {}
-
-    /// 候補を選んだら、場所を決めて、近くの停留所と便を調べる
-    func choose(_ c: MKLocalSearchCompletion, start: StopRef?, directory: StopDirectory) async {
-        working = true
-        note = nil
-        defer { working = false }
-        let req = MKLocalSearch.Request(completion: c)
-        guard let item = try? await MKLocalSearch(request: req).start().mapItems.first else {
-            note = "場所が見つかりませんでした"
-            return
+    nonisolated func completer(_ c: MKLocalSearchCompleter, didFailWithError error: Error) {
+        let msg = error.localizedDescription
+        Task { @MainActor in writeLog("地図", "候補の取得に失敗: \(msg)") }
+    }
+    func resolve(_ c: MKLocalSearchCompletion) async -> MKMapItem? {
+        do {
+            return try await MKLocalSearch(request: MKLocalSearch.Request(completion: c)).start().mapItems.first
+        } catch {
+            writeLog("地図", "場所の取得に失敗: \(c.title) \(error.localizedDescription)")
+            return nil
         }
-        destination = item
-        await findPlans(start: start, directory: directory)
+    }
+}
+
+// MARK: - 探す
+
+@MainActor
+final class RouteModel: ObservableObject {
+    struct Plan: Identifiable {
+        let id = UUID()
+        var board: NearStop
+        var alight: NearStop
+        var bus: Approach?          // 歩いて間に合う、いちばん早いバス
+        var arriveAt: Date?         // 目的地に着く見込み
+        var status: [Company: String] = [:]
+        var hasBus: Bool { bus != nil }
     }
 
-    func findPlans(start: StopRef?, directory: StopDirectory) async {
-        guard let item = destination else { return }
-        working = true
-        defer { working = false }
-        let stops = await Self.nearbyStops(item.placemark.coordinate, radius: 900, directory: directory)
-        if stops.isEmpty {
-            plans = []
-            note = "近くに、一覧にある停留所が見つかりませんでした"
-            return
-        }
-        plans = stops.map { Plan(stop: $0.stop, straightMeters: $0.meters) }
-        guard let start else {
-            note = "乗る停留所を選ぶと、直通のバスを調べます"
-            await addWalking(to: item)
-            return
-        }
-        note = nil
-        // 近くの停留所ごとに、乗る停留所からの直通の便を2社で確かめる
-        await withTaskGroup(of: (Int, [Company: String], Approach?).self) { group in
-            for (i, p) in plans.enumerated() {
-                let trip = Trip(start: start, goal: p.stop)
+    static let walkLimit = 15           // 歩いて何分までの停留所を候補にするか
+
+    @Published var boardStops: [NearStop] = []
+    @Published var alightStops: [NearStop] = []
+    @Published var plans: [Plan] = []
+    @Published var working = false
+    @Published var note: String?
+    @Published var progress: (done: Int, total: Int) = (0, 0)
+
+    /// 場所のまわりで、歩いて15分以内の停留所
+    static func walkable(from p: RoutePoint, toStops: Bool, directory: StopDirectory) async -> [NearStop] {
+        if p.kind == .stop, let s = p.stop { return [NearStop(stop: s, walkMinutes: 0, meters: 0, estimated: false)] }
+        guard let c = p.coordinate else { return [] }
+        // 15分で歩けるのはおよそ1.2km。道は曲がるので、直線では1.1kmまで探す
+        let found = await nearbyStops(c, radius: 1100, limit: 14, directory: directory)
+        writeLog("探す", "\(p.title) のまわりの停留所: \(found.count)件 \(found.map { "\($0.stop.name)(\(Int($0.meters))m)" }.joined(separator: ", "))")
+        let here = MKMapItem(placemark: MKPlacemark(coordinate: c))
+        var out: [NearStop] = []
+        await withTaskGroup(of: NearStop?.self) { group in
+            for f in found {
                 group.addTask { @MainActor in
-                    var st: [Company: String] = [:]
-                    var best: Approach?
-                    if trip.companies.isEmpty { return (i, st, nil) }
-                    for c in trip.companies {
-                        let r = await BoardModel.fetch(trip, c)
-                        if let a = r.found.min(by: { ($0.minutesLeft() ?? 9999) < ($1.minutesLeft() ?? 9999) }) {
-                            st[c] = "直通あり"
-                            if best == nil || (a.minutesLeft() ?? 9999) < (best!.minutesLeft() ?? 9999) { best = a }
-                        } else if r.text == nil {
-                            st[c] = "確かめられませんでした"
-                        } else {
-                            st[c] = "直通なし"
-                        }
+                    let stopItem = MKMapItem(placemark: MKPlacemark(coordinate: f.stop.coordinate ?? c))
+                    let req = MKDirections.Request()
+                    req.source = toStops ? here : stopItem
+                    req.destination = toStops ? stopItem : here
+                    req.transportType = .walking
+                    if let r = try? await MKDirections(request: req).calculateETA() {
+                        let m = Int((r.expectedTravelTime / 60).rounded(.up))
+                        return NearStop(stop: f.stop, walkMinutes: m, meters: r.distance, estimated: false)
                     }
-                    return (i, st, best)
+                    // 取れなければ、直線の1.3倍を分速80mで歩くとして見積もる
+                    let m = Int((f.meters * 1.3 / 80).rounded(.up))
+                    return NearStop(stop: f.stop, walkMinutes: m, meters: f.meters * 1.3, estimated: true)
                 }
             }
-            for await (i, st, best) in group {
-                plans[i].status = st
-                plans[i].next = best
-            }
+            for await n in group { if let n { out.append(n) } }
         }
-        plans.sort { (a: Plan, b: Plan) -> Bool in
-            if a.hasBus != b.hasBus { return a.hasBus }
-            return a.straightMeters < b.straightMeters
-        }
-        if !plans.contains(where: { $0.hasBus }) {
-            note = "\(start.name)から、この近くへ行く直通のバスは見つかりませんでした（乗り換えが要ります）"
-        }
-        await addWalking(to: item)
+        out = out.filter { $0.walkMinutes <= walkLimit }.sorted { $0.walkMinutes < $1.walkMinutes }
+        writeLog("探す", "歩いて\(walkLimit)分以内: \(out.map { "\($0.stop.name) \($0.walkMinutes)分" }.joined(separator: ", "))")
+        return out
     }
 
-    /// 停留所から目的地まで歩く時間（Appleの地図の徒歩ルート）
-    private func addWalking(to item: MKMapItem) async {
-        for i in plans.indices.prefix(6) {
-            let req = MKDirections.Request()
-            req.source = MKMapItem(placemark: MKPlacemark(coordinate: plans[i].stop.coordinate ?? item.placemark.coordinate))
-            req.destination = item
-            req.transportType = .walking
-            if let r = try? await MKDirections(request: req).calculateETA() {
-                plans[i].walkMinutes = Int((r.expectedTravelTime / 60).rounded(.up))
-                plans[i].walkMeters = r.distance
+    func loadStops(origin: RoutePoint?, dest: RoutePoint?, directory: StopDirectory) async {
+        if let origin { boardStops = await Self.walkable(from: origin, toStops: true, directory: directory) } else { boardStops = [] }
+        if let dest { alightStops = await Self.walkable(from: dest, toStops: false, directory: directory) } else { alightStops = [] }
+    }
+
+    /// 乗る候補 × 降りる候補 の直通の便を2社で確かめる
+    func search(origin: RoutePoint, dest: RoutePoint, pickedBoard: NearStop?, pickedAlight: NearStop?) async {
+        working = true
+        note = nil
+        plans = []
+        defer { working = false }
+        let boards = pickedBoard.map { [$0] } ?? Array(boardStops.prefix(5))
+        let alights = pickedAlight.map { [$0] } ?? Array(alightStops.prefix(5))
+        if boards.isEmpty { note = "\(origin.title)から歩いて\(Self.walkLimit)分以内に、一覧にある停留所が見つかりませんでした"; return }
+        if alights.isEmpty { note = "\(dest.title)まで歩いて\(Self.walkLimit)分以内に、一覧にある停留所が見つかりませんでした"; return }
+
+        var pairs: [(NearStop, NearStop)] = []
+        for b in boards { for a in alights where b.stop != a.stop {
+            if !Trip(start: b.stop, goal: a.stop).companies.isEmpty { pairs.append((b, a)) }
+        } }
+        if pairs.isEmpty { note = "同じ会社のバスが走る組み合わせがありません（乗り換えが要ります）"; return }
+        writeLog("探す", "\(origin.title) → \(dest.title): \(pairs.count)通りを調べます")
+        progress = (0, pairs.count)
+        let started = Date()
+
+        // いっぺんに開きすぎないよう、4つずつ調べる
+        var results: [Plan] = []
+        var next = 0
+        await withTaskGroup(of: Plan.self) { group in
+            while next < min(4, pairs.count) {
+                let (b, a) = pairs[next]
+                group.addTask { @MainActor in await Self.check(board: b, alight: a) }
+                next += 1
             }
+            for await p in group {
+                results.append(p)
+                progress.done += 1
+                plans = Self.sorted(results)
+                if next < pairs.count {
+                    let (b, a) = pairs[next]
+                    group.addTask { @MainActor in await Self.check(board: b, alight: a) }
+                    next += 1
+                }
+            }
+        }
+        writeLog("探す", String(format: "調べ終わり: %.1f秒、直通あり %d通り", Date().timeIntervalSince(started), results.filter(\.hasBus).count))
+        if !results.contains(where: { $0.hasBus }) {
+            note = "歩いて行ける停留所どうしを結ぶ直通のバスは、いま見つかりませんでした（乗り換えが要るか、今日の便が終わっています）"
+        }
+    }
+
+    private static func check(board: NearStop, alight: NearStop) async -> Plan {
+        let trip = Trip(start: board.stop, goal: alight.stop)
+        var plan = Plan(board: board, alight: alight)
+        var all: [Approach] = []
+        for c in trip.companies {
+            let r = await BoardModel.fetch(trip, c)
+            if !r.found.isEmpty { plan.status[c] = "直通あり"; all += r.found }
+            else if r.text == nil { plan.status[c] = "確かめられませんでした" }
+            else { plan.status[c] = "直通なし" }
+        }
+        // 停留所まで歩いて間に合うバスのうち、いちばん早いもの
+        let catchable = all
+            .filter { ($0.minutesLeft() ?? 0) >= board.walkMinutes }
+            .sorted { ($0.minutesLeft() ?? 9999) < ($1.minutesLeft() ?? 9999) }
+        plan.bus = catchable.first
+        if let b = plan.bus, let arr = b.arriveAt {
+            plan.arriveAt = arr.addingTimeInterval(Double(alight.walkMinutes) * 60)
+        }
+        return plan
+    }
+
+    private static func sorted(_ ps: [Plan]) -> [Plan] {
+        ps.sorted { (a: Plan, b: Plan) -> Bool in
+            if a.hasBus != b.hasBus { return a.hasBus }
+            let x = a.arriveAt ?? .distantFuture, y = b.arriveAt ?? .distantFuture
+            if x != y { return x < y }
+            return a.board.walkMinutes + a.alight.walkMinutes < b.board.walkMinutes + b.alight.walkMinutes
         }
     }
 
     /// 場所のまわりの、Appleの地図にあるバス停（公共交通）を探し、2社の停留所の一覧と名前で突き合わせる
-    static func nearbyStops(_ center: CLLocationCoordinate2D, radius: Double, directory: StopDirectory)
+    static func nearbyStops(_ center: CLLocationCoordinate2D, radius: Double, limit: Int = 8, directory: StopDirectory)
         async -> [(stop: StopRef, meters: Double)] {
         let req = MKLocalPointsOfInterestRequest(center: center, radius: radius)
         req.pointOfInterestFilter = MKPointOfInterestFilter(including: [.publicTransport])
@@ -155,7 +237,7 @@ final class DestinationModel: NSObject, ObservableObject, MKLocalSearchCompleter
             }
         }
         out.sort { $0.meters < $1.meters }
-        return Array(out.prefix(8))
+        return Array(out.prefix(limit))
     }
 
     static func cleanStopName(_ s: String) -> String {
@@ -167,6 +249,8 @@ final class DestinationModel: NSObject, ObservableObject, MKLocalSearchCompleter
         if let r = t.range(of: #"\s*\([^)]*\)$"#, options: .regularExpression) { t.removeSubrange(r) }
         return t.trimmingCharacters(in: .whitespaces)
     }
+}
+
 }
 
 /// 現在地を1回だけ取る（使うときだけ許可を求める）
@@ -214,164 +298,305 @@ final class OneShotLocation: NSObject, ObservableObject, CLLocationManagerDelega
     }
 }
 
+
+// MARK: - 画面
+
+/// 出発地と目的地から探す（どちらも現在地・場所・バス停から選べる）
 struct DestinationSearchView: View {
     @EnvironmentObject var store: TripStore
     @EnvironmentObject var directory: StopDirectory
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var model = DestinationModel()
-    @StateObject private var location = OneShotLocation()
+    @StateObject private var model = RouteModel()
 
-    @State private var destText = ""
-    @State private var startText = ""
-    @State private var start: StopRef?
-    @State private var editingStart = false
-    @State private var nearMe: [StopRef] = []
-    @State private var locNote: String?
+    @State private var origin: RoutePoint?
+    @State private var dest: RoutePoint?
+    @State private var pickedBoard: NearStop?
+    @State private var pickedAlight: NearStop?
+    @State private var saved: UUID?
 
     var body: some View {
         NavigationStack {
             List {
-                startSection
-                destSection
+                Section("出発地") {
+                    PointField(placeholder: "現在地・場所・バス停", allowHere: true, point: $origin)
+                }
+                if let o = origin, o.kind != .stop {
+                    StopChoiceSection(title: "乗る停留所（\(o.title)から歩いて\(RouteModel.walkLimit)分以内）",
+                                      stops: model.boardStops, picked: $pickedBoard, loading: model.working && model.boardStops.isEmpty)
+                }
+                Section("目的地") {
+                    PointField(placeholder: "場所・バス停（例: 大船駅 ルミネ）", allowHere: false, point: $dest)
+                }
+                if let d = dest, d.kind != .stop {
+                    StopChoiceSection(title: "降りる停留所（\(d.title)まで歩いて\(RouteModel.walkLimit)分以内）",
+                                      stops: model.alightStops, picked: $pickedAlight, loading: model.working && model.alightStops.isEmpty)
+                }
                 resultSection
             }
-            .navigationTitle("目的地から探す")
+            .navigationTitle("探す")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) {
+                    Button { Task { await runSearch() } } label: { Image(systemName: "arrow.clockwise") }
+                        .disabled(origin == nil || dest == nil || model.working)
+                }
             }
             .task { if directory.needsBuild { await directory.build() } }
+            .onChange(of: origin) { _, _ in pickedBoard = nil; Task { await reloadStops() } }
+            .onChange(of: dest) { _, _ in pickedAlight = nil; Task { await reloadStops() } }
+            .onChange(of: pickedBoard) { _, _ in Task { await runSearch() } }
+            .onChange(of: pickedAlight) { _, _ in Task { await runSearch() } }
         }
     }
 
-    // 乗る停留所
-    private var startSection: some View {
-        Section("乗る停留所") {
-            HStack {
-                StopTextField(text: $startText, placeholder: "停留所名（ひらがなでも）", isActive: editingStart) {
-                    editingStart = true
-                }
-                .frame(height: 34)
-                if start != nil { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
-            }
-            .onChange(of: startText) { _, new in
-                if let s = start, s.name != new { start = nil }
-                editingStart = true
-            }
-            if editingStart && start == nil && !startText.isEmpty {
-                ForEach(directory.search(startText, limit: 8), id: \.stop.id) { (e: StopDirectory.Entry) in
-                    CandidateRow(stop: e.stop) { pickStart(e.stop) }
-                }
-            }
-            Button { Task { await useCurrentLocation() } } label: {
-                Label("現在地の近くの停留所から選ぶ", systemImage: "location")
-            }
-            if let n = locNote { Text(n).font(.caption).foregroundStyle(.secondary) }
-            ForEach(nearMe, id: \.id) { (s: StopRef) in
-                CandidateRow(stop: s) { pickStart(s) }
-            }
-        }
-    }
-
-    // 目的地
-    private var destSection: some View {
-        Section("目的地（店・施設・駅・住所）") {
-            TextField("例: 大船駅 ルミネ", text: $destText)
-                .onChange(of: destText) { _, new in
-                    editingStart = false
-                    model.type(new)
-                }
-            if model.destination == nil || destText != (model.destination?.name ?? "") {
-                ForEach(model.completions, id: \.self) { (c: MKLocalSearchCompletion) in
-                    Button {
-                        destText = c.title
-                        model.completions = []
-                        Task { await model.choose(c, start: start, directory: directory) }
-                    } label: {
-                        VStack(alignment: .leading) {
-                            Text(c.title).foregroundStyle(.primary)
-                            if !c.subtitle.isEmpty { Text(c.subtitle).font(.caption).foregroundStyle(.secondary) }
-                        }
+    @ViewBuilder private var resultSection: some View {
+        if origin != nil && dest != nil {
+            Section {
+                if model.working {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text(model.progress.total > 0 ? "調べています（\(model.progress.done)/\(model.progress.total)）" : "調べています…")
+                            .foregroundStyle(.secondary)
                     }
                 }
+                if let n = model.note { Text(n).font(.subheadline).foregroundStyle(.secondary) }
+                ForEach(model.plans.filter(\.hasBus)) { (p: RouteModel.Plan) in
+                    RoutePlanCard(plan: p, destTitle: dest?.title ?? "", saved: saved == p.id) { save(p) }
+                }
+                let none = model.plans.filter { !$0.hasBus }
+                if !none.isEmpty && !model.working {
+                    DisclosureGroup("直通のない組み合わせ（\(none.count)）") {
+                        ForEach(none) { (p: RouteModel.Plan) in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(p.board.stop.name) → \(p.alight.stop.name)").font(.subheadline)
+                                Text(p.status.map { "\($0.key.label): \($0.value)" }.sorted().joined(separator: "　"))
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .font(.subheadline)
+                }
+            } header: {
+                Text("行き方")
             }
         }
     }
 
-    // 結果
-    private var resultSection: some View {
-        Section {
-            if model.working { HStack { ProgressView(); Text("調べています…").foregroundStyle(.secondary) } }
-            if let n = model.note { Text(n).font(.subheadline).foregroundStyle(.secondary) }
-            ForEach(model.plans) { (p: DestinationModel.Plan) in
-                PlanRow(plan: p, canSave: start != nil) { save(p) }
-            }
-        } header: {
-            if let d = model.destination?.name { Text("\(d)の近くの停留所") }
-        }
+    private func reloadStops() async {
+        await model.loadStops(origin: origin, dest: dest, directory: directory)
+        await runSearch()
     }
 
-    private func pickStart(_ s: StopRef) {
-        start = s
-        startText = s.name
-        editingStart = false
-        nearMe = []
-        if model.destination != nil {
-            Task { await model.findPlans(start: s, directory: directory) }
-        }
+    private func runSearch() async {
+        guard let o = origin, let d = dest, !model.working else { return }
+        await model.search(origin: o, dest: d, pickedBoard: pickedBoard, pickedAlight: pickedAlight)
     }
 
-    private func useCurrentLocation() async {
-        locNote = "現在地を調べています…"
-        guard let here = await location.current() else {
-            locNote = "現在地が使えませんでした。停留所の名前で選べます"
-            return
-        }
-        let found = await DestinationModel.nearbyStops(here.coordinate, radius: 700, directory: directory)
-        nearMe = found.map(\.stop)
-        locNote = found.isEmpty ? "近くに、一覧にある停留所が見つかりませんでした" : nil
-    }
-
-    private func save(_ p: DestinationModel.Plan) {
-        guard let s = start else { return }
-        store.add(Trip(start: s, goal: p.stop, destination: model.destination?.name, walkMinutes: p.walkMinutes))
-        dismiss()
+    private func save(_ p: RouteModel.Plan) {
+        let toPlace = dest?.kind != .stop
+        store.add(Trip(start: p.board.stop, goal: p.alight.stop,
+                       destination: toPlace ? dest?.title : nil,
+                       walkMinutes: toPlace ? p.alight.walkMinutes : nil))
+        saved = p.id
+        writeLog("探す", "区間を登録: \(p.board.stop.name) → \(p.alight.stop.name)")
     }
 }
 
-struct PlanRow: View {
-    let plan: DestinationModel.Plan
-    let canSave: Bool
-    let save: () -> Void
+/// 出発地・目的地の入力欄（現在地・地図の場所・バス停の候補を出す）
+struct PointField: View {
+    let placeholder: String
+    let allowHere: Bool
+    @Binding var point: RoutePoint?
+    @EnvironmentObject var directory: StopDirectory
+    @StateObject private var places = PlaceCompleter()
+    @StateObject private var location = OneShotLocation()
+    @State private var text = ""
+    @State private var editing = false
+    @State private var locating = false
+    @State private var locNote: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(plan.stop.name).font(.headline)
+        if let p = point, !editing {
+            HStack(spacing: 10) {
+                Image(systemName: p.icon).foregroundStyle(p.kind == .stop ? Color.orange : Color.accentColor).frame(width: 24)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(p.title).font(.body.weight(.semibold))
+                    Text(kindLabel(p)).font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
-                if let a = plan.next, let m = a.minutesLeft() {
-                    Text(m == 0 ? "まもなく" : "あと\(m)分").font(.title3.monospacedDigit().bold())
+                Button("変える") { text = ""; editing = true }.buttonStyle(.borderless)
+            }
+        } else {
+            StopTextField(text: $text, placeholder: placeholder, isActive: editing) { editing = true }
+                .frame(height: 34)
+                .onChange(of: text) { _, new in editing = true; places.type(new) }
+            if allowHere {
+                Button { Task { await useHere() } } label: {
+                    HStack {
+                        Label("現在地", systemImage: "location.fill")
+                        Spacer()
+                        if locating { ProgressView() }
+                    }
+                }
+                if let n = locNote { Text(n).font(.caption).foregroundStyle(.secondary) }
+            }
+            if !text.isEmpty {
+                ForEach(directory.search(text, limit: 4), id: \.stop.id) { (e: StopDirectory.Entry) in
+                    Button { choose(RoutePoint(kind: .stop, title: e.stop.name, coordinate: nil, stop: e.stop)) } label: {
+                        suggestion(icon: "bus.fill", tint: .orange, title: e.stop.name, sub: stopSub(e.stop))
+                    }
+                }
+                ForEach(places.completions, id: \.self) { (c: MKLocalSearchCompletion) in
+                    Button { Task { await choosePlace(c) } } label: {
+                        suggestion(icon: "mappin.circle.fill", tint: .accentColor, title: c.title, sub: c.subtitle)
+                    }
                 }
             }
-            HStack(spacing: 8) {
-                if let w = plan.walkMinutes {
-                    Label("降りて歩いて\(w)分" + (plan.walkMeters.map { "（\(Int($0))m）" } ?? ""), systemImage: "figure.walk")
-                } else {
-                    Label("目的地まで約\(Int(plan.straightMeters))m（直線）", systemImage: "figure.walk")
-                }
-            }
-            .font(.caption).foregroundStyle(.secondary)
-            if let a = plan.next {
-                Text("\(a.company.label) \(a.route ?? "") \(a.destination.map { "\($0)行き" } ?? "")")
-                    .font(.caption)
-            }
-            if !plan.status.isEmpty {
-                Text(plan.status.map { "\($0.key.label): \($0.value)" }.sorted().joined(separator: "　"))
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
-            if canSave && plan.hasBus {
-                Button("この区間を登録", action: save).font(.subheadline.bold()).buttonStyle(.borderless)
+            if point != nil {
+                Button("やめる") { editing = false }.font(.caption)
             }
         }
-        .padding(.vertical, 2)
+    }
+
+    private func stopSub(_ s: StopRef) -> String {
+        let companies: String = s.companies.map(\.label).joined(separator: "・")
+        if let a = s.area { return "バス停・\(companies)・\(a)" }
+        return "バス停・\(companies)"
+    }
+
+    private func kindLabel(_ p: RoutePoint) -> String {
+        switch p.kind {
+        case .here: return "現在地"
+        case .place: return "地図の場所"
+        case .stop: return "バス停・" + (p.stop?.companies.map(\.label).joined(separator: "・") ?? "")
+        }
+    }
+
+    private func suggestion(icon: String, tint: Color, title: String, sub: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon).foregroundStyle(tint).frame(width: 24)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).foregroundStyle(.primary)
+                if !sub.isEmpty { Text(sub).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+            }
+        }
+    }
+
+    private func choose(_ p: RoutePoint) {
+        point = p
+        editing = false
+        text = ""
+        places.completions = []
+        writeLog("探す", "\(allowHere ? "出発地" : "目的地")を選んだ: \(p.title)（\(kindLabel(p))）")
+    }
+
+    private func choosePlace(_ c: MKLocalSearchCompletion) async {
+        guard let item = await places.resolve(c) else { locNote = "場所が見つかりませんでした"; return }
+        choose(RoutePoint(kind: .place, title: item.name ?? c.title, coordinate: item.placemark.coordinate, stop: nil))
+    }
+
+    private func useHere() async {
+        locating = true
+        locNote = nil
+        defer { locating = false }
+        guard let here = await location.current() else {
+            locNote = "現在地が使えませんでした（設定で位置情報を許可するか、場所やバス停で選べます）"
+            writeLog("位置", "現在地が取れなかった")
+            return
+        }
+        writeLog("位置", String(format: "現在地 %.4f, %.4f（誤差%.0fm）", here.coordinate.latitude, here.coordinate.longitude, here.horizontalAccuracy))
+        choose(RoutePoint(kind: .here, title: "現在地", coordinate: here.coordinate, stop: nil))
+    }
+}
+
+/// 歩いて行ける停留所の候補。選ばなければ近い順に全部調べる
+struct StopChoiceSection: View {
+    let title: String
+    let stops: [NearStop]
+    @Binding var picked: NearStop?
+    let loading: Bool
+
+    var body: some View {
+        Section {
+            if stops.isEmpty {
+                Text(loading ? "停留所を探しています…" : "歩いて\(RouteModel.walkLimit)分以内に、一覧にある停留所がありません")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            } else {
+                row(title: "おまかせ（近い\(min(5, stops.count))か所を調べる）", sub: nil, selected: picked == nil) { picked = nil }
+                ForEach(stops) { s in
+                    row(title: s.stop.name, sub: detail(s), selected: picked?.id == s.id) { picked = s }
+                }
+            }
+        } header: {
+            Text(title)
+        }
+    }
+
+    private func detail(_ s: NearStop) -> String {
+        let walk: String = "歩いて\(s.walkMinutes)分" + (s.estimated ? "（見積もり）" : "")
+        let companies: String = s.stop.companies.map(\.label).joined(separator: "・")
+        return "\(walk)・\(Int(s.meters))m・\(companies)"
+    }
+
+    private func row(title: String, sub: String?, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).foregroundStyle(.primary)
+                    if let sub { Text(sub).font(.caption).foregroundStyle(.secondary) }
+                }
+                Spacer()
+                if selected { Image(systemName: "checkmark").foregroundStyle(Color.accentColor).fontWeight(.semibold) }
+            }
+        }
+    }
+}
+
+/// 1つの行き方
+struct RoutePlanCard: View {
+    let plan: RouteModel.Plan
+    let destTitle: String
+    let saved: Bool
+    let save: () -> Void
+    private func hm(_ d: Date?) -> String { d?.formatted(date: .omitted, time: .shortened) ?? "--:--" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let b = plan.bus {
+                HStack(alignment: .firstTextBaseline) {
+                    CompanyBadge(company: b.company)
+                    if let r = b.route { Text(r).font(.caption.weight(.semibold)) }
+                    Text("\(b.destination ?? "?")行き").font(.subheadline.weight(.semibold)).lineLimit(1)
+                    Spacer()
+                    Countdown(a: b, size: 26)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    step("figure.walk", plan.board.walkMinutes == 0 ? "\(plan.board.stop.name)から乗る" : "\(plan.board.stop.name)まで歩いて\(plan.board.walkMinutes)分")
+                    step("bus.fill", "\(hm(b.departAt))発 → \(plan.alight.stop.name) \(hm(b.arriveAt))着")
+                    if plan.alight.walkMinutes > 0 {
+                        step("figure.walk", "\(destTitle)まで歩いて\(plan.alight.walkMinutes)分")
+                    }
+                }
+                .font(.caption)
+                if let arr = plan.arriveAt {
+                    Text("\(destTitle)に \(hm(arr)) ごろ着").font(.subheadline.weight(.bold))
+                }
+            }
+            Button(action: save) {
+                Label(saved ? "登録しました" : "この区間を一覧に登録", systemImage: saved ? "checkmark" : "plus")
+            }
+            .font(.subheadline.weight(.semibold))
+            .buttonStyle(.borderless)
+            .disabled(saved)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func step(_ icon: String, _ text: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon).frame(width: 16).foregroundStyle(.secondary)
+            Text(text)
+        }
     }
 }
