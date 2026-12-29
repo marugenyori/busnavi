@@ -424,6 +424,7 @@ struct DestinationSearchView: View {
     @State private var pickedBoard: NearStop?
     @State private var pickedAlight: NearStop?
     @State private var saved: UUID?
+    @State private var mapPlan: RouteModel.Plan?
 
     var body: some View {
         NavigationStack {
@@ -469,6 +470,9 @@ struct DestinationSearchView: View {
             .onChange(of: dest) { _, _ in pickedAlight = nil; Task { await reloadStops() } }
             .onChange(of: pickedBoard) { _, _ in Task { await runSearch() } }
             .onChange(of: pickedAlight) { _, _ in Task { await runSearch() } }
+            .sheet(item: $mapPlan) { p in
+                RouteMapView(plan: p, origin: origin, dest: dest, saved: saved == p.id) { save(p) }
+            }
         }
     }
 
@@ -484,7 +488,7 @@ struct DestinationSearchView: View {
                 }
                 if let n = model.note { Text(n).font(.subheadline).foregroundStyle(.secondary) }
                 ForEach(model.plans.filter(\.hasBus)) { (p: RouteModel.Plan) in
-                    RoutePlanCard(plan: p, destTitle: dest?.title ?? "", saved: saved == p.id) { save(p) }
+                    RoutePlanCard(plan: p, destTitle: dest?.title ?? "", saved: saved == p.id, onMap: { mapPlan = p }) { save(p) }
                 }
                 if model.lookingFarther {
                     HStack(spacing: 8) {
@@ -499,7 +503,7 @@ struct DestinationSearchView: View {
                             .font(.subheadline.weight(.bold)).foregroundStyle(.orange)
                         Text("\(f.alight.stop.name)まで直通で行けます。そこから\(dest?.title ?? "目的地")まで、まだ約\(farText)あります（歩くと\(f.alight.walkMinutes)分ほど）。")
                             .font(.caption).foregroundStyle(.secondary)
-                        RoutePlanCard(plan: f, destTitle: dest?.title ?? "", saved: saved == f.id, showsWalkToDest: false) { save(f) }
+                        RoutePlanCard(plan: f, destTitle: dest?.title ?? "", saved: saved == f.id, showsWalkToDest: false, onMap: { mapPlan = f }) { save(f) }
                     }
                 }
                 let none = model.plans.filter { !$0.hasBus }
@@ -738,6 +742,7 @@ struct RoutePlanCard: View {
     let destTitle: String
     let saved: Bool
     var showsWalkToDest = true
+    var onMap: (() -> Void)? = nil
     let save: () -> Void
     private func hm(_ d: Date?) -> String { d?.formatted(date: .omitted, time: .shortened) ?? "--:--" }
 
@@ -763,14 +768,22 @@ struct RoutePlanCard: View {
                     Text("\(destTitle)に \(hm(arr)) ごろ着").font(.subheadline.weight(.bold))
                 }
             }
-            Button(action: save) {
-                Label(saved ? "登録しました" : "この区間を一覧に登録", systemImage: saved ? "checkmark" : "plus")
+            HStack(spacing: 18) {
+                if let onMap {
+                    Button(action: onMap) { Label("地図で見る", systemImage: "map") }
+                        .buttonStyle(.borderless)
+                }
+                Button(action: save) {
+                    Label(saved ? "登録しました" : "この区間を一覧に登録", systemImage: saved ? "checkmark" : "plus")
+                }
+                .buttonStyle(.borderless)
+                .disabled(saved)
             }
             .font(.subheadline.weight(.semibold))
-            .buttonStyle(.borderless)
-            .disabled(saved)
         }
         .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .onTapGesture { onMap?() }
     }
 
     private func step(_ icon: String, _ text: String) -> some View {
