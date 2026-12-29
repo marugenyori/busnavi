@@ -98,14 +98,14 @@ enum ApproachParser {
         let text = normalize(raw)
         let parts = text.components(separatedBy: "詳細")
         guard parts.count > 1 else { return [] }
-        let goalKey = squash(trip.goal.naviName(company) ?? trip.to)
+        let goalKey = nameKey(trip.goal.naviName(company) ?? trip.to)
         var out: [Approach] = []
         let timeRe = #"予定時刻\s*(\d{1,2}:\d{2})(?:\s*(?:発車|到着)予測\s*(\d{1,2}:\d{2}))?"#
         for i in 1..<parts.count {
             let body = parts[i]
             guard body.contains("予定時刻") else { continue }
             // 降りる停留所の名前が「着」の欄にないバスは、この区間を走らないので外す
-            let flat = squash(body)
+            let flat = nameKey(body)
             guard let goalAt = flat.range(of: "着" + goalKey) ?? flat.range(of: goalKey, options: .backwards) else { continue }
             var a = Approach(company: company, tripID: trip.id, from: trip.from, to: trip.to)
             let prevLines = parts[i - 1].components(separatedBy: .newlines)
@@ -148,7 +148,7 @@ enum ApproachParser {
     }
 
     /// 空白をなくし、ヶ・ケなどの違いをそろえる（名前を比べるため）
-    static func squash(_ s: String) -> String {
+    static func nameKey(_ s: String) -> String {
         normalize(s)
             .replacingOccurrences(of: "ヶ", with: "ケ").replacingOccurrences(of: "ヵ", with: "カ")
             .components(separatedBy: .whitespacesAndNewlines).joined()
