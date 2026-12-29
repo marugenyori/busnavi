@@ -193,6 +193,7 @@ struct StopTextField: UIViewRepresentable {
     @Binding var text: String
     var placeholder: String
     var isActive: Bool
+    var focusOnAppear: Bool = false
     var onFocus: () -> Void
 
     func makeUIView(context: Context) -> UITextField {
@@ -204,6 +205,10 @@ struct StopTextField: UIViewRepresentable {
         f.delegate = context.coordinator
         f.addTarget(context.coordinator, action: #selector(Coordinator.changed(_:)), for: .editingChanged)
         f.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        if focusOnAppear {
+            // シートが出きってからキーボードを出す
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { f.becomeFirstResponder() }
+        }
         return f
     }
     func updateUIView(_ f: UITextField, context: Context) {

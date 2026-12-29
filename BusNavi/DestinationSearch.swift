@@ -25,6 +25,9 @@ struct RoutePoint: Equatable {
     }
 }
 
+/// 探す画面を開いたときに、どちらの欄を入力するか
+enum RouteFocus { case origin, dest }
+
 /// 歩いて行ける停留所
 struct NearStop: Identifiable, Hashable {
     var stop: StopRef
@@ -306,9 +309,11 @@ struct DestinationSearchView: View {
     @EnvironmentObject var directory: StopDirectory
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = RouteModel()
+    @StateObject private var location = OneShotLocation()
 
-    @State private var origin: RoutePoint?
-    @State private var dest: RoutePoint?
+    @Binding var origin: RoutePoint?
+    @Binding var dest: RoutePoint?
+    var focus: RouteFocus = .dest
     @State private var pickedBoard: NearStop?
     @State private var pickedAlight: NearStop?
     @State private var saved: UUID?
@@ -317,14 +322,14 @@ struct DestinationSearchView: View {
         NavigationStack {
             List {
                 Section("出発地") {
-                    PointField(placeholder: "現在地・場所・バス停", allowHere: true, point: $origin)
+                    PointField(placeholder: "現在地・場所・バス停", allowHere: true, point: $origin, autoFocus: focus == .origin)
                 }
                 if let o = origin, o.kind != .stop {
                     StopChoiceSection(title: "乗る停留所（\(o.title)から歩いて\(RouteModel.walkLimit)分以内）",
                                       stops: model.boardStops, picked: $pickedBoard, loading: model.working && model.boardStops.isEmpty)
                 }
                 Section("目的地") {
-                    PointField(placeholder: "場所・バス停（例: 大船駅 ルミネ）", allowHere: false, point: $dest)
+                    PointField(placeholder: "場所・バス停（例: 大船駅 ルミネ）", allowHere: false, point: $dest, autoFocus: focus == .dest)
                 }
                 if let d = dest, d.kind != .stop {
                     StopChoiceSection(title: "降りる停留所（\(d.title)まで歩いて\(RouteModel.walkLimit)分以内）",
@@ -341,7 +346,18 @@ struct DestinationSearchView: View {
                         .disabled(origin == nil || dest == nil || model.working)
                 }
             }
-            .task { if directory.needsBuild { await directory.build() } }
+            .task {
+                if directory.needsBuild { await directory.build() }
+            }
+            .task {
+                // 目的地から入れるときは、出発地を現在地にしておく（あとで変えられる）
+                if origin == nil, focus == .dest, let here = await location.current() {
+                    origin = RoutePoint(kind: .here, title: "現在地", coordinate: here.coordinate, stop: nil)
+                    writeLog("位置", String(format: "出発地を現在地に %.4f, %.4f", here.coordinate.latitude, here.coordinate.longitude))
+                } else if origin != nil, dest != nil {
+                    await reloadStops()
+                }
+            }
             .onChange(of: origin) { _, _ in pickedBoard = nil; Task { await reloadStops() } }
             .onChange(of: dest) { _, _ in pickedAlight = nil; Task { await reloadStops() } }
             .onChange(of: pickedBoard) { _, _ in Task { await runSearch() } }
@@ -407,6 +423,7 @@ struct PointField: View {
     let placeholder: String
     let allowHere: Bool
     @Binding var point: RoutePoint?
+    var autoFocus = false
     @EnvironmentObject var directory: StopDirectory
     @StateObject private var places = PlaceCompleter()
     @StateObject private var location = OneShotLocation()
@@ -414,6 +431,14 @@ struct PointField: View {
     @State private var editing = false
     @State private var locating = false
     @State private var locNote: String?
+
+    init(placeholder: String, allowHere: Bool, point: Binding<RoutePoint?>, autoFocus: Bool = false) {
+        self.placeholder = placeholder
+        self.allowHere = allowHere
+        self._point = point
+        self.autoFocus = autoFocus
+        self._editing = State(initialValue: autoFocus)
+    }
 
     var body: some View {
         if let p = point, !editing {
@@ -427,7 +452,7 @@ struct PointField: View {
                 Button("変える") { text = ""; editing = true }.buttonStyle(.borderless)
             }
         } else {
-            StopTextField(text: $text, placeholder: placeholder, isActive: editing) { editing = true }
+            StopTextField(text: $text, placeholder: placeholder, isActive: editing, focusOnAppear: autoFocus) { editing = true }
                 .frame(height: 34)
                 .onChange(of: text) { _, new in editing = true; places.type(new) }
             if allowHere {
@@ -508,6 +533,9 @@ struct PointField: View {
         choose(RoutePoint(kind: .here, title: "現在地", coordinate: here.coordinate, stop: nil))
     }
 }
+
+/// 探す画面を開いたときに、どちらの欄を入力するか
+enum RouteFocus { case origin, dest }
 
 /// 歩いて行ける停留所の候補。選ばなければ近い順に全部調べる
 struct StopChoiceSection: View {

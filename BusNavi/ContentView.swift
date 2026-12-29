@@ -160,6 +160,9 @@ struct ContentView: View {
     @State private var showDest = false
     @State private var showTrips = false
     @State private var filter: UUID? = nil   // nil = すべて
+    @State private var origin: RoutePoint?
+    @State private var dest: RoutePoint?
+    @State private var focus: RouteFocus = .dest
     private let timer = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
 
     private var shown: [Approach] {
@@ -170,11 +173,26 @@ struct ContentView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    RouteBoxes(origin: $origin, dest: $dest) { f in
+                        focus = f
+                        showDest = true
+                    }
+                    .padding(.top, 8)
                     if store.trips.isEmpty {
-                        EmptyTripsCard(onAdd: { showAdd = true }, onDest: { showDest = true })
+                        EmptyTripsCard(onAdd: { showAdd = true }, onDest: { focus = .dest; showDest = true })
                     } else {
-                        if store.trips.count > 1 {
-                            TripChips(trips: store.trips, filter: $filter)
+                        HStack(spacing: 8) {
+                            Button { showTrips = true } label: {
+                                Image(systemName: "list.bullet")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(width: 36, height: 36)
+                                    .background(Circle().fill(Color(.secondarySystemGroupedBackground)))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("登録した区間")
+                            if store.trips.count > 1 {
+                                TripChips(trips: store.trips, filter: $filter)
+                            }
                         }
                         BoardSection(approaches: shown, loading: board.loading)
                         NoticeCard(trips: store.trips, problems: board.problems, filter: filter)
@@ -186,19 +204,11 @@ struct ContentView: View {
             }
             .background(Color(.systemGroupedBackground))
             .refreshable { await board.refresh(store.trips) }
-            .navigationTitle("バスあと何分")
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { showTrips = true } label: { Image(systemName: "list.bullet") }
-                        .accessibilityLabel("登録した区間")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    // メニューにすると、シートを閉じたあとにボタンが消えることがあるので、ふつうのボタンにする
-                    Button { showDest = true } label: { Image(systemName: "plus.magnifyingglass").font(.title3) }
-                        .accessibilityLabel("探して追加")
-                }
+            .toolbar(.hidden, for: .navigationBar)
+            .sheet(isPresented: $showDest) {
+                DestinationSearchView(origin: $origin, dest: $dest, focus: focus)
+                    .environmentObject(store).environmentObject(directory)
             }
-            .sheet(isPresented: $showDest) { DestinationSearchView().environmentObject(store).environmentObject(directory) }
             .sheet(isPresented: $showAdd) { AddTripView().environmentObject(store).environmentObject(directory) }
             .sheet(isPresented: $showTrips) {
                 TripsView(board: board).environmentObject(store).environmentObject(directory)
@@ -216,6 +226,57 @@ struct ContentView: View {
                 Task { await board.refresh(new) }
             }
         }
+    }
+}
+
+/// いちばん上の「出発地」「目的地」のボックス
+struct RouteBoxes: View {
+    @Binding var origin: RoutePoint?
+    @Binding var dest: RoutePoint?
+    let open: (RouteFocus) -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(spacing: 0) {
+                box(label: "出発地", point: origin, placeholder: "現在地・場所・バス停", dot: Color.accentColor) { open(.origin) }
+                Divider().padding(.leading, 40)
+                box(label: "目的地", point: dest, placeholder: "どこへ行く？", dot: Color.red) { open(.dest) }
+            }
+            Button {
+                let o = origin
+                origin = dest
+                dest = o
+            } label: {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(Color(.tertiarySystemGroupedBackground)))
+            }
+            .buttonStyle(.plain)
+            .disabled(origin == nil && dest == nil)
+            .accessibilityLabel("出発地と目的地を入れ替える")
+        }
+        .padding(.leading, 14).padding(.trailing, 10).padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+    }
+
+    private func box(label: String, point: RoutePoint?, placeholder: String, dot: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Circle().fill(dot).frame(width: 10, height: 10).frame(width: 18)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(label).font(.caption2).foregroundStyle(.secondary)
+                    Text(point?.title ?? placeholder)
+                        .font(.body.weight(point == nil ? .regular : .semibold))
+                        .foregroundStyle(point == nil ? Color.secondary : Color.primary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -583,6 +644,8 @@ struct TripsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showAdd = false
     @State private var showDest = false
+    @State private var origin: RoutePoint?
+    @State private var dest: RoutePoint?
 
     var body: some View {
         NavigationStack {
@@ -628,7 +691,10 @@ struct TripsView: View {
                 ToolbarItem(placement: .topBarLeading) { EditButton() }
                 ToolbarItem(placement: .topBarTrailing) { Button("閉じる") { dismiss() } }
             }
-            .sheet(isPresented: $showDest) { DestinationSearchView().environmentObject(store).environmentObject(directory) }
+            .sheet(isPresented: $showDest) {
+                DestinationSearchView(origin: $origin, dest: $dest, focus: .origin)
+                    .environmentObject(store).environmentObject(directory)
+            }
             .sheet(isPresented: $showAdd) { AddTripView().environmentObject(store).environmentObject(directory) }
         }
     }
