@@ -92,16 +92,14 @@ struct RouteMapView: View {
                     Spacer()
                     Countdown(a: b, size: 26)
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    if plan.board.walkMinutes > 0 {
-                        step("figure.walk", .blue, "\(origin?.title ?? "出発地")から\(plan.board.stop.name)まで歩いて\(plan.board.walkMinutes)分")
-                    }
-                    step("bus.fill", color, "\(plan.board.stop.name) \(hm(b.departAt))発 → \(plan.alight.stop.name) \(hm(b.arriveAt))着")
-                    if plan.alight.walkMinutes > 0 {
-                        step("figure.walk", .blue, "\(plan.alight.stop.name)から\(dest?.title ?? "目的地")まで歩いて\(plan.alight.walkMinutes)分")
-                    }
+                HStack(alignment: .top, spacing: 6) {
+                    StopBox(label: "乗る", name: plan.board.stop.name, time: "\(hm(b.departAt))発",
+                            walk: plan.board.walkMinutes > 0 ? "歩いて\(plan.board.walkMinutes)分" : nil, tint: .accentColor)
+                    Image(systemName: "arrow.right").font(.caption.weight(.bold)).foregroundStyle(.tertiary)
+                        .padding(.top, 22)
+                    StopBox(label: "降りる", name: plan.alight.stop.name, time: "\(hm(b.arriveAt))着",
+                            walk: plan.alight.walkMinutes > 0 ? "そこから歩いて\(plan.alight.walkMinutes)分" : nil, tint: .red)
                 }
-                .font(.subheadline)
             }
             // バスの線は推定だと分かるように
             Label(busIsStraight

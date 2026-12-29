@@ -432,16 +432,23 @@ struct DestinationSearchView: View {
                 Section("出発地") {
                     PointField(placeholder: "現在地・場所・バス停", allowHere: true, point: $origin, autoFocus: focus == .origin)
                 }
-                if let o = origin, o.kind != .stop {
-                    StopChoiceSection(title: "乗る停留所（\(o.title)から歩いて\(RouteModel.walkLimit)分以内）",
-                                      stops: model.boardStops, picked: $pickedBoard, loading: model.working && model.boardStops.isEmpty)
-                }
                 Section("目的地") {
                     PointField(placeholder: "場所・バス停（例: 大船駅 ルミネ）", allowHere: false, point: $dest, autoFocus: focus == .dest)
                 }
-                if let d = dest, d.kind != .stop {
-                    StopChoiceSection(title: "降りる停留所（\(d.title)まで歩いて\(RouteModel.walkLimit)分以内）",
-                                      stops: model.alightStops, picked: $pickedAlight, loading: model.working && model.alightStops.isEmpty)
+                if origin != nil || dest != nil {
+                    // 乗る停留所と降りる停留所の候補を、左右に並べる
+                    Section {
+                        HStack(alignment: .top, spacing: 10) {
+                            StopColumn(title: "乗る", point: origin, isBoard: true,
+                                       stops: model.boardStops, picked: $pickedBoard, loading: model.working)
+                            Divider()
+                            StopColumn(title: "降りる", point: dest, isBoard: false,
+                                       stops: model.alightStops, picked: $pickedAlight, loading: model.working)
+                        }
+                        .padding(.vertical, 4)
+                    } header: {
+                        Text("停留所（歩いて\(RouteModel.walkLimit)分以内）")
+                    }
                 }
                 resultSection
             }
@@ -693,6 +700,62 @@ struct PointField: View {
     }
 }
 
+/// 乗る側・降りる側の停留所の候補を1列で（左右に2つ並べて使う）
+struct StopColumn: View {
+    let title: String
+    let point: RoutePoint?
+    let isBoard: Bool
+    let stops: [NearStop]
+    @Binding var picked: NearStop?
+    let loading: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.caption.weight(.bold)).foregroundStyle(isBoard ? Color.accentColor : Color.red)
+            if let p = point, p.kind == .stop {
+                // バス停そのものを選んだとき
+                cell(name: p.title, sub: "この停留所", selected: true) {}
+            } else if point == nil {
+                Text(isBoard ? "出発地を選ぶと出ます" : "目的地を選ぶと出ます")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if stops.isEmpty {
+                Text(loading ? "探しています…" : "15分以内にありません")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                cell(name: "おまかせ", sub: "近い\(min(5, stops.count))か所", selected: picked == nil) { picked = nil }
+                ForEach(stops.prefix(8)) { s in
+                    cell(name: s.stop.name, sub: walkText(s), selected: picked?.id == s.id) { picked = s }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private func walkText(_ s: NearStop) -> String {
+        "歩いて\(s.walkMinutes)分" + (s.estimated ? "（目安）" : "")
+    }
+
+    private func cell(name: String, sub: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(name)
+                    .font(.subheadline.weight(selected ? .bold : .regular))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2).minimumScaleFactor(0.8)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(sub).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8).padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(selected ? Color.accentColor.opacity(0.15) : Color(.tertiarySystemGroupedBackground)))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(selected ? Color.accentColor : Color.clear, lineWidth: 1.5))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 /// 歩いて行ける停留所の候補。選ばなければ近い順に全部調べる
 struct StopChoiceSection: View {
     let title: String
@@ -756,14 +819,15 @@ struct RoutePlanCard: View {
                     Spacer()
                     Countdown(a: b, size: 26)
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    step("figure.walk", plan.board.walkMinutes == 0 ? "\(plan.board.stop.name)から乗る" : "\(plan.board.stop.name)まで歩いて\(plan.board.walkMinutes)分")
-                    step("bus.fill", "\(hm(b.departAt))発 → \(plan.alight.stop.name) \(hm(b.arriveAt))着")
-                    if showsWalkToDest && plan.alight.walkMinutes > 0 {
-                        step("figure.walk", "\(destTitle)まで歩いて\(plan.alight.walkMinutes)分")
-                    }
+                // 乗る停留所と降りる停留所を左右に並べる
+                HStack(alignment: .top, spacing: 6) {
+                    StopBox(label: "乗る", name: plan.board.stop.name, time: "\(hm(b.departAt))発",
+                            walk: plan.board.walkMinutes > 0 ? "歩いて\(plan.board.walkMinutes)分" : nil, tint: .accentColor)
+                    Image(systemName: "arrow.right").font(.caption.weight(.bold)).foregroundStyle(.tertiary)
+                        .padding(.top, 22)
+                    StopBox(label: "降りる", name: plan.alight.stop.name, time: "\(hm(b.arriveAt))着",
+                            walk: showsWalkToDest && plan.alight.walkMinutes > 0 ? "そこから歩いて\(plan.alight.walkMinutes)分" : nil, tint: .red)
                 }
-                .font(.caption)
                 if showsWalkToDest, let arr = plan.arriveAt {
                     Text("\(destTitle)に \(hm(arr)) ごろ着").font(.subheadline.weight(.bold))
                 }
@@ -791,5 +855,30 @@ struct RoutePlanCard: View {
             Image(systemName: icon).frame(width: 16).foregroundStyle(.secondary)
             Text(text)
         }
+    }
+}
+
+
+/// 乗る・降りる停留所の箱（左右に並べて使う）
+struct StopBox: View {
+    let label: String
+    let name: String
+    let time: String
+    let walk: String?
+    let tint: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.caption2.weight(.bold)).foregroundStyle(tint)
+            Text(name).font(.subheadline.weight(.semibold))
+                .lineLimit(2).minimumScaleFactor(0.8).fixedSize(horizontal: false, vertical: true)
+            Text(time).font(.caption.monospacedDigit())
+            if let walk {
+                Label(walk, systemImage: "figure.walk").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(.tertiarySystemGroupedBackground)))
     }
 }
