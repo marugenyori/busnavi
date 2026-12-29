@@ -95,6 +95,9 @@ final class RouteModel: ObservableObject {
     @Published var working = false
     @Published var note: String?
     @Published var progress: (done: Int, total: Int) = (0, 0)
+    @Published var farthest: Plan?          // 直通がないとき、バスでいちばん目的地に近づける行き方
+    @Published var farthestMeters: Double?  // そこから目的地までの直線距離
+    @Published var lookingFarther = false
 
     /// 場所のまわりで、歩いて15分以内の停留所
     static func walkable(from p: RoutePoint, toStops: Bool, directory: StopDirectory) async -> [NearStop] {
@@ -125,6 +128,12 @@ final class RouteModel: ObservableObject {
             for await n in group { if let n { out.append(n) } }
         }
         out = out.filter { $0.walkMinutes <= walkLimit }.sorted { $0.walkMinutes < $1.walkMinutes }
+        // 同じ名前・同じ会社の停留所が2つ出ることがあるので、近いほうだけ残す
+        var seenNames = Set<String>()
+        out = out.filter { n in
+            let k = n.stop.name + "|" + n.stop.companies.map(\.rawValue).joined()
+            return seenNames.insert(k).inserted
+        }
         writeLog("探す", "歩いて\(walkLimit)分以内: \(out.map { "\($0.stop.name) \($0.walkMinutes)分" }.joined(separator: ", "))")
         return out
     }
@@ -135,10 +144,12 @@ final class RouteModel: ObservableObject {
     }
 
     /// 乗る候補 × 降りる候補 の直通の便を2社で確かめる
-    func search(origin: RoutePoint, dest: RoutePoint, pickedBoard: NearStop?, pickedAlight: NearStop?) async {
+    func search(origin: RoutePoint, dest: RoutePoint, pickedBoard: NearStop?, pickedAlight: NearStop?, directory: StopDirectory) async {
         working = true
         note = nil
         plans = []
+        farthest = nil
+        farthestMeters = nil
         defer { working = false }
         let boards = pickedBoard.map { [$0] } ?? Array(boardStops.prefix(5))
         let alights = pickedAlight.map { [$0] } ?? Array(alightStops.prefix(5))
@@ -176,8 +187,57 @@ final class RouteModel: ObservableObject {
         }
         writeLog("探す", String(format: "調べ終わり: %.1f秒、直通あり %d通り", Date().timeIntervalSince(started), results.filter(\.hasBus).count))
         if !results.contains(where: { $0.hasBus }) {
-            note = "歩いて行ける停留所どうしを結ぶ直通のバスは、いま見つかりませんでした（乗り換えが要るか、今日の便が終わっています）"
+            note = "歩いて行ける停留所どうしを結ぶ直通のバスは、いま見つかりませんでした"
+            await findFarthest(boards: boards, dest: dest, checked: Set(alights.map(\.stop.id)), directory: directory)
         }
+    }
+
+    /// 直通がないとき: 乗れる停留所から出るバスで、目的地にいちばん近づける停留所を探す
+    private func findFarthest(boards: [NearStop], dest: RoutePoint, checked: Set<String>, directory: StopDirectory) async {
+        guard let goal = dest.coordinate else {
+            writeLog("探す", "目的地の位置が分からないので、近づける所は探せません")
+            return
+        }
+        lookingFarther = true
+        defer { lookingFarther = false }
+        // 目的地に近い順に、4kmまでの停留所を候補にする
+        let around = await Self.nearbyStops(goal, radius: 4000, limit: 40, directory: directory)
+            .filter { !checked.contains($0.stop.id) }
+        let starts = Array(boards.prefix(3))
+        writeLog("探す", "近づける所を探します: 候補\(around.count)か所")
+        var i = 0
+        let batch = 6
+        while i < around.count {
+            let group = Array(around[i..<min(i + batch, around.count)])
+            i += batch
+            var pairs: [(NearStop, NearStop, Double)] = []
+            for g in group {
+                let alight = NearStop(stop: g.stop, walkMinutes: Int((g.meters * 1.3 / 80).rounded(.up)), meters: g.meters * 1.3, estimated: true)
+                for b in starts where b.stop != g.stop && !Trip(start: b.stop, goal: g.stop).companies.isEmpty {
+                    pairs.append((b, alight, g.meters))
+                }
+            }
+            if pairs.isEmpty { continue }
+            progress = (0, pairs.count)
+            var found: [(Plan, Double)] = []
+            await withTaskGroup(of: (Plan, Double).self) { tg in
+                for (b, a, m) in pairs {
+                    tg.addTask { @MainActor in (await Self.check(board: b, alight: a), m) }
+                }
+                for await r in tg {
+                    progress.done += 1
+                    if r.0.hasBus { found.append(r) }
+                }
+            }
+            if let best = found.min(by: { $0.1 < $1.1 }) {
+                farthest = best.0
+                farthestMeters = best.1
+                writeLog("探す", "近づける所: \(best.0.alight.stop.name)（目的地まで直線\(Int(best.1))m）")
+                return
+            }
+        }
+        writeLog("探す", "4km以内に、直通で行ける停留所はありませんでした")
+        note = "乗れる停留所からのバスでは、目的地の4km以内まで行けるものが、いま見つかりませんでした"
     }
 
     private static func check(board: NearStop, alight: NearStop) async -> Plan {
@@ -379,6 +439,22 @@ struct DestinationSearchView: View {
                 ForEach(model.plans.filter(\.hasBus)) { (p: RouteModel.Plan) in
                     RoutePlanCard(plan: p, destTitle: dest?.title ?? "", saved: saved == p.id) { save(p) }
                 }
+                if model.lookingFarther {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("バスで目的地にいちばん近づける所を探しています（\(model.progress.done)/\(model.progress.total)）")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+                if let f = model.farthest {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("バスで行けるのはここまで", systemImage: "flag.checkered")
+                            .font(.subheadline.weight(.bold)).foregroundStyle(.orange)
+                        Text("\(f.alight.stop.name)まで直通で行けます。そこから\(dest?.title ?? "目的地")まで、まだ約\(farText)あります（歩くと\(f.alight.walkMinutes)分ほど）。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        RoutePlanCard(plan: f, destTitle: dest?.title ?? "", saved: saved == f.id, showsWalkToDest: false) { save(f) }
+                    }
+                }
                 let none = model.plans.filter { !$0.hasBus }
                 if !none.isEmpty && !model.working {
                     DisclosureGroup("直通のない組み合わせ（\(none.count)）") {
@@ -398,6 +474,11 @@ struct DestinationSearchView: View {
         }
     }
 
+    private var farText: String {
+        guard let m = model.farthestMeters else { return "?" }
+        return m >= 1000 ? String(format: "%.1fkm", m / 1000) : "\(Int(m))m"
+    }
+
     private func reloadStops() async {
         await model.loadStops(origin: origin, dest: dest, directory: directory)
         await runSearch()
@@ -405,7 +486,7 @@ struct DestinationSearchView: View {
 
     private func runSearch() async {
         guard let o = origin, let d = dest, !model.working else { return }
-        await model.search(origin: o, dest: d, pickedBoard: pickedBoard, pickedAlight: pickedAlight)
+        await model.search(origin: o, dest: d, pickedBoard: pickedBoard, pickedAlight: pickedAlight, directory: directory)
     }
 
     private func save(_ p: RouteModel.Plan) {
@@ -466,8 +547,9 @@ struct PointField: View {
                 if let n = locNote { Text(n).font(.caption).foregroundStyle(.secondary) }
             }
             if !text.isEmpty {
-                ForEach(directory.search(text, limit: 4), id: \.stop.id) { (e: StopDirectory.Entry) in
-                    Button { choose(RoutePoint(kind: .stop, title: e.stop.name, coordinate: nil, stop: e.stop)) } label: {
+                if allowHere {
+                ForEach(directory.search(text, limit: allowHere ? 4 : 3), id: \.stop.id) { (e: StopDirectory.Entry) in
+                    Button { Task { await chooseStop(e.stop) } } label: {
                         suggestion(icon: "bus.fill", tint: .orange, title: e.stop.name, sub: stopSub(e.stop))
                     }
                 }
@@ -475,6 +557,18 @@ struct PointField: View {
                     Button { Task { await choosePlace(c) } } label: {
                         suggestion(icon: "mappin.circle.fill", tint: .accentColor, title: c.title, sub: c.subtitle)
                     }
+                }
+                } else {
+                ForEach(places.completions, id: \.self) { (c: MKLocalSearchCompletion) in
+                    Button { Task { await choosePlace(c) } } label: {
+                        suggestion(icon: "mappin.circle.fill", tint: .accentColor, title: c.title, sub: c.subtitle)
+                    }
+                }
+                ForEach(directory.search(text, limit: allowHere ? 4 : 3), id: \.stop.id) { (e: StopDirectory.Entry) in
+                    Button { Task { await chooseStop(e.stop) } } label: {
+                        suggestion(icon: "bus.fill", tint: .orange, title: e.stop.name, sub: stopSub(e.stop))
+                    }
+                }
                 }
             }
             if point != nil {
@@ -515,6 +609,20 @@ struct PointField: View {
         writeLog("探す", "\(allowHere ? "出発地" : "目的地")を選んだ: \(p.title)（\(kindLabel(p))）")
     }
 
+    /// バス停を選んだら、地図でそのバス停の位置も探しておく（近づける所を探すのに使う）
+    private func chooseStop(_ stop: StopRef) async {
+        var coord = stop.coordinate
+        if coord == nil {
+            let req = MKLocalSearch.Request()
+            req.naturalLanguageQuery = "\(stop.name) バス停"
+            req.region = MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 35.37, longitude: 139.53),
+                                            latitudinalMeters: 60_000, longitudinalMeters: 60_000)
+            coord = try? await MKLocalSearch(request: req).start().mapItems.first?.placemark.coordinate
+            writeLog("地図", "バス停の位置 \(stop.name): " + (coord.map { String(format: "%.4f, %.4f", $0.latitude, $0.longitude) } ?? "見つからず"))
+        }
+        choose(RoutePoint(kind: .stop, title: stop.name, coordinate: coord, stop: stop))
+    }
+
     private func choosePlace(_ c: MKLocalSearchCompletion) async {
         guard let item = await places.resolve(c) else { locNote = "場所が見つかりませんでした"; return }
         choose(RoutePoint(kind: .place, title: item.name ?? c.title, coordinate: item.placemark.coordinate, stop: nil))
@@ -533,9 +641,6 @@ struct PointField: View {
         choose(RoutePoint(kind: .here, title: "現在地", coordinate: here.coordinate, stop: nil))
     }
 }
-
-/// 探す画面を開いたときに、どちらの欄を入力するか
-enum RouteFocus { case origin, dest }
 
 /// 歩いて行ける停留所の候補。選ばなければ近い順に全部調べる
 struct StopChoiceSection: View {
@@ -585,6 +690,7 @@ struct RoutePlanCard: View {
     let plan: RouteModel.Plan
     let destTitle: String
     let saved: Bool
+    var showsWalkToDest = true
     let save: () -> Void
     private func hm(_ d: Date?) -> String { d?.formatted(date: .omitted, time: .shortened) ?? "--:--" }
 
@@ -601,12 +707,12 @@ struct RoutePlanCard: View {
                 VStack(alignment: .leading, spacing: 4) {
                     step("figure.walk", plan.board.walkMinutes == 0 ? "\(plan.board.stop.name)から乗る" : "\(plan.board.stop.name)まで歩いて\(plan.board.walkMinutes)分")
                     step("bus.fill", "\(hm(b.departAt))発 → \(plan.alight.stop.name) \(hm(b.arriveAt))着")
-                    if plan.alight.walkMinutes > 0 {
+                    if showsWalkToDest && plan.alight.walkMinutes > 0 {
                         step("figure.walk", "\(destTitle)まで歩いて\(plan.alight.walkMinutes)分")
                     }
                 }
                 .font(.caption)
-                if let arr = plan.arriveAt {
+                if showsWalkToDest, let arr = plan.arriveAt {
                     Text("\(destTitle)に \(hm(arr)) ごろ着").font(.subheadline.weight(.bold))
                 }
             }
