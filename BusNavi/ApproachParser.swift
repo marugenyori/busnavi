@@ -94,7 +94,7 @@ enum ApproachParser {
     //   発 ○○ / 予定時刻 11:59 発車予測 12:04
     //   着 △△駅 / 予定時刻 12:18 到着予測 12:22
     //   約 11 分で発車します
-    static func parseEnoden(_ raw: String, trip: Trip, now: Date = Date()) -> [Approach] {
+    static func parseEnoden(_ raw: String, trip: Trip, company: Company = .enoden, now: Date = Date()) -> [Approach] {
         let text = normalize(raw)
         let parts = text.components(separatedBy: "詳細")
         guard parts.count > 1 else { return [] }
@@ -103,7 +103,7 @@ enum ApproachParser {
         for i in 1..<parts.count {
             let body = parts[i]
             guard body.contains("予定時刻") else { continue }
-            var a = Approach(company: .enoden, tripID: trip.id, from: trip.from, to: trip.to)
+            var a = Approach(company: company, tripID: trip.id, from: trip.from, to: trip.to)
             let prevLines = parts[i - 1].components(separatedBy: .newlines)
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }

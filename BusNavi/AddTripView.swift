@@ -157,7 +157,7 @@ struct AddTripView: View {
                             found = ApproachParser.parseKanachu(r.text, html: r.html, trip: t)
                         } else {
                             text = try await PageTextFetcher().fetchText(url, markers: ApproachParser.enodenMarkers)
-                            found = ApproachParser.parseEnoden(text, trip: t)
+                            found = ApproachParser.parseEnoden(text, trip: t, company: c)
                         }
                         if !found.isEmpty { return (c, "走っています（\(found.count)台）") }
                         if text.contains("見つかりません") || text.contains("エラー") { return (c, "この区間のバスはありません") }

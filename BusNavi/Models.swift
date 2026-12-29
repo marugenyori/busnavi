@@ -3,9 +3,27 @@ import CoreLocation
 
 /// バス会社
 enum Company: String, Codable, CaseIterable, Identifiable {
-    case kanachu, enoden
+    case kanachu, enoden, sotetsu, odakyu
     var id: String { rawValue }
-    var label: String { self == .enoden ? "江ノ電" : "神奈中" }
+    var label: String {
+        switch self {
+        case .kanachu: return "神奈中"
+        case .enoden: return "江ノ電"
+        case .sotetsu: return "相鉄"
+        case .odakyu: return "小田急"
+        }
+    }
+    /// 江ノ電・相鉄・小田急は同じしくみ（バスナビ）。そのホスト名
+    var naviHost: String? {
+        switch self {
+        case .kanachu: return nil
+        case .enoden: return "enoden-bus.bus-navigation.jp"
+        case .sotetsu: return "sotetsu-bus.bus-navigation.jp"
+        case .odakyu: return "odakyu.bus-navigation.jp"
+        }
+    }
+    /// バスナビの会社（江ノ電以外）
+    static let otherNavi: [Company] = [.sotetsu, .odakyu]
 }
 
 /// 停留所。会社ごとの呼び方を持つ（片方の会社だけのこともある）
@@ -14,14 +32,30 @@ struct StopRef: Codable, Hashable, Identifiable {
     var area: String?         // 市区名（神奈中の一覧にあるとき）
     var kanachuNo: String?    // 神奈中バスロケの停留所番号
     var enodenName: String?   // 江ノ電バスナビでの停留所名
+    var naviNames: [String: String]?   // 相鉄・小田急のバスナビでの停留所名（会社 → 名前）
     var lat: Double?          // 地図で見つけたときの位置（目的地検索で使う）
     var lng: Double?
-    var id: String { "\(name)|\(area ?? "")|\(kanachuNo ?? "")|\(enodenName ?? "")" }
+    var id: String {
+        let others = (naviNames ?? [:]).sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ",")
+        return "\(name)|\(area ?? "")|\(kanachuNo ?? "")|\(enodenName ?? "")|\(others)"
+    }
+
+    init(name: String, area: String? = nil, kanachuNo: String? = nil, enodenName: String? = nil,
+         naviNames: [String: String]? = nil, lat: Double? = nil, lng: Double? = nil) {
+        self.name = name; self.area = area; self.kanachuNo = kanachuNo; self.enodenName = enodenName
+        self.naviNames = naviNames; self.lat = lat; self.lng = lng
+    }
+
+    /// その会社のバスナビでの名前
+    func naviName(_ c: Company) -> String? {
+        c == .enoden ? enodenName : naviNames?[c.rawValue]
+    }
 
     var companies: [Company] {
         var c: [Company] = []
         if kanachuNo != nil { c.append(.kanachu) }
         if enodenName != nil { c.append(.enoden) }
+        for o in Company.otherNavi where naviNames?[o.rawValue] != nil { c.append(o) }
         return c
     }
     var label: String { area.map { "\(name)（\($0)）" } ?? name }
@@ -100,9 +134,9 @@ struct Trip: Codable, Identifiable, Hashable {
         case .kanachu:
             guard let a = start.kanachuNo, let b = goal.kanachuNo else { return nil }
             return URL(string: "https://real.kanachu.jp/pc/displayapproachinfo?fNO=\(a)&tNO=\(b)")
-        case .enoden:
-            guard let a = start.enodenName, let b = goal.enodenName else { return nil }
-            var c = URLComponents(string: "https://enoden-bus.bus-navigation.jp/wgsys/wgs/bus.htm")!
+        case .enoden, .sotetsu, .odakyu:
+            guard let host = company.naviHost, let a = start.naviName(company), let b = goal.naviName(company) else { return nil }
+            var c = URLComponents(string: "https://\(host)/wgsys/wgs/bus.htm")!
             c.queryItems = [
                 .init(name: "tabName", value: "searchTab"),
                 .init(name: "from", value: a), .init(name: "fromType", value: "1"),

@@ -116,10 +116,10 @@ final class BoardModel: ObservableObject {
                 // 読めなかったときだけWebViewで読み直す
                 let text = try await PageTextFetcher().fetchText(j.url, markers: ApproachParser.kanachuMarkers)
                 return Result(key: k, text: text, found: ApproachParser.parseKanachu(text, trip: j.trip))
-            case .enoden:
-                // 江ノ電はページを開いてからJavaScriptで中身を描くのでWebViewで読む
+            case .enoden, .sotetsu, .odakyu:
+                // バスナビ（江ノ電・相鉄・小田急）はページを開いてからJavaScriptで中身を描くのでWebViewで読む
                 let text = try await PageTextFetcher().fetchText(j.url, markers: ApproachParser.enodenMarkers)
-                return Result(key: k, text: text, found: ApproachParser.parseEnoden(text, trip: j.trip))
+                return Result(key: k, text: text, found: ApproachParser.parseEnoden(text, trip: j.trip, company: j.company))
             }
         } catch {
             return Result(key: k, text: nil, found: [], error: error.localizedDescription)
@@ -132,7 +132,12 @@ final class BoardModel: ObservableObject {
 extension Company {
     /// 会社の色（江ノ電は緑、神奈中はオレンジ）
     var color: Color {
-        self == .enoden ? Color(red: 0.05, green: 0.58, blue: 0.38) : Color(red: 0.93, green: 0.47, blue: 0.08)
+        switch self {
+        case .enoden: return Color(red: 0.05, green: 0.58, blue: 0.38)
+        case .kanachu: return Color(red: 0.93, green: 0.47, blue: 0.08)
+        case .sotetsu: return Color(red: 0.05, green: 0.27, blue: 0.62)
+        case .odakyu: return Color(red: 0.10, green: 0.55, blue: 0.85)
+        }
     }
 }
 

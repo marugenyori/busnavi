@@ -284,7 +284,10 @@ final class RouteModel: ObservableObject {
             let name = cleanStopName(raw)
             let pm = it.placemark
             let place = (pm.locality ?? "") + (pm.subLocality ?? "")
-            let matches = directory.entries.filter { $0.stop.name == name || ($0.stop.enodenName.map { cleanStopName($0) } == name) }
+            let matches = directory.entries.filter { e in
+                e.stop.name == name || (e.stop.enodenName.map { cleanStopName($0) } == name)
+                    || (e.stop.naviNames?.values.contains { cleanStopName($0) == name } ?? false)
+            }
             // 同じ名前が別の市にもあるときは、市区が合うものを選ぶ
             let local = matches.filter { e in
                 guard let a = e.stop.area else { return true }

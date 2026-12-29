@@ -19,7 +19,7 @@ final class StopDirectory: ObservableObject {
     private var fileURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("stops.v1.json")
+        return dir.appendingPathComponent("stops.v2.json")
     }
     private struct Saved: Codable { var at: Date; var entries: [Entry] }
 
@@ -39,27 +39,31 @@ final class StopDirectory: ObservableObject {
     func build() async {
         guard !building else { return }
         building = true
-        message = "停留所の一覧を準備しています（初回だけ、1分ほど）"
+        message = "停留所の一覧を準備しています（初回だけ、2〜3分ほど）"
         defer { building = false }
 
         async let k = StopListHarvester().kanachu()
-        async let e = StopListHarvester().enoden()
+        async let e = StopListHarvester().navi(host: Company.enoden.naviHost!)
+        async let so = StopListHarvester().navi(host: Company.sotetsu.naviHost!)
+        async let od = StopListHarvester().navi(host: Company.odakyu.naviHost!)
         let kana = await k
         let eno = await e
-        writeLog("停留所", "一覧を作りました: 神奈中 \(kana.count)件・江ノ電 \(eno.count)件")
+        let others: [Company: [String]] = [.sotetsu: await so, .odakyu: await od]
+        writeLog("停留所", "一覧を作りました: 神奈中 \(kana.count)件・江ノ電 \(eno.count)件・相鉄 \(others[.sotetsu]?.count ?? 0)件・小田急 \(others[.odakyu]?.count ?? 0)件")
 
         guard !kana.isEmpty || !eno.isEmpty else {
             message = "停留所の一覧を取れませんでした。通信のよいところでもう一度試してください"
             return
         }
         var list = merge(kanachu: kana, enoden: eno)
+        for (c, names) in others { mergeNavi(&list, company: c, names: names) }
         // はじめから入っている停留所は必ず残す
         for s in StopCatalog.all where !list.contains(where: { $0.stop.kanachuNo == s.kanachuNo && s.kanachuNo != nil }) {
             list.append(Entry(stop: s, reading: Reading.of(s.name), initial: nil))
         }
         entries = list
         builtAt = Date()
-        message = "神奈中 \(kana.count)・江ノ電 \(eno.count) の停留所を入れました"
+        message = "神奈中 \(kana.count)・江ノ電 \(eno.count)・相鉄 \(others[.sotetsu]?.count ?? 0)・小田急 \(others[.odakyu]?.count ?? 0) の停留所を入れました"
         if let data = try? JSONEncoder().encode(Saved(at: builtAt!, entries: list)) {
             try? data.write(to: fileURL)
         }
@@ -96,6 +100,38 @@ final class StopDirectory: ObservableObject {
             }
         }
         return out
+    }
+
+    /// 相鉄・小田急が走っている市区（同じ名前の停留所とまとめる）
+    static let naviAreas: [Company: [String]] = [
+        .sotetsu: ["横浜市旭区", "横浜市瀬谷区", "横浜市泉区", "横浜市戸塚区", "横浜市保土ケ谷区", "横浜市西区", "横浜市神奈川区",
+                   "横浜市緑区", "横浜市栄区", "横浜市港南区", "横浜市南区", "大和市", "藤沢市", "綾瀬市", "海老名市", "座間市"],
+        .odakyu: ["川崎市麻生区", "川崎市多摩区", "川崎市宮前区", "川崎市高津区", "川崎市中原区", "横浜市青葉区", "横浜市都筑区", "横浜市緑区"],
+    ]
+
+    /// 相鉄・小田急の停留所を、同じ名前の停留所にまとめる（なければ新しく足す）
+    private func mergeNavi(_ out: inout [Entry], company c: Company, names: [String]) {
+        let areas = Self.naviAreas[c] ?? []
+        var byName: [String: [Int]] = [:]
+        for (i, e) in out.enumerated() { byName[e.stop.name, default: []].append(i) }
+        for n in Set(names) {
+            let base = Self.aliases[n] ?? n
+            let same = byName[base] ?? []
+            // 走っている市区の停留所、市区の分からない停留所、同じ名前が1つだけ、の順にまとめる先を選ぶ
+            var targets = same.filter { areas.contains(out[$0].stop.area ?? "") }
+            if targets.isEmpty { targets = same.filter { out[$0].stop.area == nil } }
+            if targets.isEmpty && same.count == 1 { targets = same }
+            if targets.isEmpty {
+                out.append(Entry(stop: StopRef(name: n, naviNames: [c.rawValue: n]), reading: Reading.of(n), initial: nil))
+                byName[n, default: []].append(out.count - 1)
+            } else {
+                for i in targets {
+                    var m = out[i].stop.naviNames ?? [:]
+                    m[c.rawValue] = n
+                    out[i].stop.naviNames = m
+                }
+            }
+        }
     }
 
     private func splitArea(_ s: String) -> (String, String?) {
@@ -241,10 +277,10 @@ final class StopListHarvester: NSObject, WKNavigationDelegate {
         return out
     }
 
-    /// 江ノ電: 停留所の入力欄に「あ」「い」…と入れて、出てくる候補を全部集める
-    func enoden() async -> [String] {
+    /// バスナビ（江ノ電・相鉄・小田急）: 停留所の入力欄に「あ」「い」…と入れて、出てくる候補を全部集める
+    func navi(host: String) async -> [String] {
         defer { close() }
-        guard let url = URL(string: "https://enoden-bus.bus-navigation.jp/wgsys/wgs/search.htm?locale=ja"),
+        guard let url = URL(string: "https://\(host)/wgsys/wgs/search.htm?locale=ja"),
               let wv = await open(url) else { return [] }
         let js = #"""
         const kana = 'あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわがぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽ'.split('');
