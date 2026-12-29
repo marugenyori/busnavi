@@ -154,7 +154,11 @@ final class RouteModel: ObservableObject {
         let boards = pickedBoard.map { [$0] } ?? Array(boardStops.prefix(5))
         let alights = pickedAlight.map { [$0] } ?? Array(alightStops.prefix(5))
         if boards.isEmpty { note = "\(origin.title)から歩いて\(Self.walkLimit)分以内に、一覧にある停留所が見つかりませんでした"; return }
-        if alights.isEmpty { note = "\(dest.title)まで歩いて\(Self.walkLimit)分以内に、一覧にある停留所が見つかりませんでした"; return }
+        if alights.isEmpty {
+            note = "\(dest.title)まで歩いて\(Self.walkLimit)分以内に、一覧にある停留所が見つかりませんでした"
+            await findFarthest(boards: boards, dest: dest, checked: [], directory: directory)
+            return
+        }
 
         var pairs: [(NearStop, NearStop)] = []
         for b in boards { for a in alights where b.stop != a.stop {
@@ -270,24 +274,59 @@ final class RouteModel: ObservableObject {
         }
     }
 
-    /// 場所のまわりの、Appleの地図にあるバス停（公共交通）を探し、2社の停留所の一覧と名前で突き合わせる
+    /// 場所のまわりの、Appleの地図にあるバス停を集める（いくつかの探し方を合わせる）
+    static func transitItems(_ center: CLLocationCoordinate2D, radius: Double) async -> [MKMapItem] {
+        var items: [MKMapItem] = []
+        // 1. 公共交通の場所を、範囲で探す
+        let poi = MKLocalPointsOfInterestRequest(center: center, radius: min(radius, MKLocalPointsOfInterestRequest.maxRadius))
+        poi.pointOfInterestFilter = MKPointOfInterestFilter(including: [.publicTransport])
+        if let r = try? await MKLocalSearch(request: poi).start().mapItems { items += r }
+        // 2. 「バス停」「バス」の言葉で探す（1で出てこないバス停が出ることがある）
+        for q in ["バス停", "バス", "停留所"] {
+            let req = MKLocalSearch.Request()
+            req.naturalLanguageQuery = q
+            req.region = MKCoordinateRegion(center: center, latitudinalMeters: radius * 2, longitudinalMeters: radius * 2)
+            req.resultTypes = .pointOfInterest
+            if let r = try? await MKLocalSearch(request: req).start().mapItems { items += r }
+        }
+        let here = CLLocation(latitude: center.latitude, longitude: center.longitude)
+        var seen = Set<String>()
+        return items.filter { it in
+            let c = it.placemark.coordinate
+            let key = "\(it.name ?? "")|\(Int(c.latitude * 10000))|\(Int(c.longitude * 10000))"
+            guard seen.insert(key).inserted else { return false }
+            return CLLocation(latitude: c.latitude, longitude: c.longitude).distance(from: here) <= radius
+        }
+    }
+
+    /// 場所のまわりのバス停を、停留所の一覧と名前で突き合わせる
     static func nearbyStops(_ center: CLLocationCoordinate2D, radius: Double, limit: Int = 8, directory: StopDirectory)
         async -> [(stop: StopRef, meters: Double)] {
-        let req = MKLocalPointsOfInterestRequest(center: center, radius: radius)
-        req.pointOfInterestFilter = MKPointOfInterestFilter(including: [.publicTransport])
-        guard let items = try? await MKLocalSearch(request: req).start().mapItems else { return [] }
+        let items = await transitItems(center, radius: radius)
         let here = CLLocation(latitude: center.latitude, longitude: center.longitude)
+        // 一覧を、整えた名前で引けるようにしておく
+        var byName: [String: [StopDirectory.Entry]] = [:]
+        for e in directory.entries {
+            var names = Set([cleanStopName(e.stop.name)])
+            if let n = e.stop.enodenName { names.insert(cleanStopName(n)) }
+            for n in (e.stop.naviNames ?? [:]).values { names.insert(cleanStopName(n)) }
+            for n in names { byName[n, default: []].append(e) }
+        }
         var out: [(stop: StopRef, meters: Double)] = []
         var seen = Set<String>()
+        var unmatched: [String] = []
         for it in items {
             guard let raw = it.name else { continue }
             let name = cleanStopName(raw)
             let pm = it.placemark
             let place = (pm.locality ?? "") + (pm.subLocality ?? "")
-            let matches = directory.entries.filter { e in
-                e.stop.name == name || (e.stop.enodenName.map { cleanStopName($0) } == name)
-                    || (e.stop.naviNames?.values.contains { cleanStopName($0) == name } ?? false)
+            var matches = byName[name] ?? []
+            if matches.isEmpty {
+                // 「〜入口」「〜前」などがあるかないかの違いは、どちらかがもう片方を含んでいれば同じとみなす
+                let close = byName.filter { k, _ in k.count >= 3 && name.count >= 3 && (name.hasPrefix(k) || k.hasPrefix(name)) }
+                if close.count <= 2 { matches = close.values.flatMap { $0 } }
             }
+            if matches.isEmpty { unmatched.append(raw); continue }
             // 同じ名前が別の市にもあるときは、市区が合うものを選ぶ
             let local = matches.filter { e in
                 guard let a = e.stop.area else { return true }
@@ -295,13 +334,17 @@ final class RouteModel: ObservableObject {
             }
             for e in (local.isEmpty ? matches : local) where !seen.contains(e.stop.id) {
                 seen.insert(e.stop.id)
-                var s = e.stop
-                s.lat = pm.coordinate.latitude
-                s.lng = pm.coordinate.longitude
+                var st = e.stop
+                st.lat = pm.coordinate.latitude
+                st.lng = pm.coordinate.longitude
                 let m = CLLocation(latitude: pm.coordinate.latitude, longitude: pm.coordinate.longitude).distance(from: here)
-                out.append((s, m))
+                out.append((st, m))
             }
         }
+        if !unmatched.isEmpty {
+            writeLog("地図", "一覧と合わなかった地図の場所 \(unmatched.count)件: \(unmatched.prefix(15).joined(separator: " / "))")
+        }
+        writeLog("地図", "地図の場所 \(items.count)件のうち、停留所に合ったもの \(out.count)件（一覧 \(directory.entries.count)件）")
         out.sort { $0.meters < $1.meters }
         return Array(out.prefix(limit))
     }
@@ -311,8 +354,9 @@ final class RouteModel: ObservableObject {
         for w in ["バス停留所", "バス停", "停留所", "(バス)", "バス乗り場", "バスのりば"] {
             t = t.replacingOccurrences(of: w, with: "")
         }
-        // 末尾の「(〜行き)」「(1番のりば)」などを外す
-        if let r = t.range(of: #"\s*\([^)]*\)$"#, options: .regularExpression) { t.removeSubrange(r) }
+        // 末尾の「(〜行き)」「〔江ノ電バス〕」「【1番のりば】」などを外す（いくつ続いても）
+        while let r = t.range(of: #"\s*[\(\[〔【「][^\)\]〕】」]*[\)\]〕】」]\s*$"#, options: .regularExpression) { t.removeSubrange(r) }
+        t = t.replacingOccurrences(of: "ヶ", with: "ケ").replacingOccurrences(of: "ヵ", with: "カ").replacingOccurrences(of: " ", with: "")
         return t.trimmingCharacters(in: .whitespaces)
     }
 }
