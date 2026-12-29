@@ -98,11 +98,15 @@ enum ApproachParser {
         let text = normalize(raw)
         let parts = text.components(separatedBy: "詳細")
         guard parts.count > 1 else { return [] }
+        let goalKey = squash(trip.goal.naviName(company) ?? trip.to)
         var out: [Approach] = []
         let timeRe = #"予定時刻\s*(\d{1,2}:\d{2})(?:\s*(?:発車|到着)予測\s*(\d{1,2}:\d{2}))?"#
         for i in 1..<parts.count {
             let body = parts[i]
             guard body.contains("予定時刻") else { continue }
+            // 降りる停留所の名前が「着」の欄にないバスは、この区間を走らないので外す
+            let flat = squash(body)
+            guard let goalAt = flat.range(of: "着" + goalKey) ?? flat.range(of: goalKey, options: .backwards) else { continue }
             var a = Approach(company: company, tripID: trip.id, from: trip.from, to: trip.to)
             let prevLines = parts[i - 1].components(separatedBy: .newlines)
                 .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -126,8 +130,9 @@ enum ApproachParser {
                     if late > 0 { a.delayMinutes = late }
                 }
             }
-            if times.count > 1 {
-                let arr = times[1]
+            // 着く時刻は、降りる停留所の名前より後ろの「予定時刻」から読む
+            let afterGoal = String(flat[goalAt.upperBound...])
+            if let arr = all(#"予定時刻(\d{1,2}:\d{2})(?:到着予測(\d{1,2}:\d{2}))?"#, in: afterGoal).first {
                 a.arriveAt = (arr.count > 1 && !arr[1].isEmpty ? time(arr[1], now: now) : nil) ?? time(arr[0], now: now)
             }
             a.soon = body.contains("まもなく")
@@ -140,6 +145,13 @@ enum ApproachParser {
             out.append(a)
         }
         return out
+    }
+
+    /// 空白をなくし、ヶ・ケなどの違いをそろえる（名前を比べるため）
+    static func squash(_ s: String) -> String {
+        normalize(s)
+            .replacingOccurrences(of: "ヶ", with: "ケ").replacingOccurrences(of: "ヵ", with: "カ")
+            .components(separatedBy: .whitespacesAndNewlines).joined()
     }
 
     // MARK: - 神奈中: バスの位置
