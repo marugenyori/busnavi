@@ -15,6 +15,8 @@ struct RouteMapView: View {
     @State private var walkOut: MKPolyline?
     @State private var busLine: MKPolyline?
     @State private var busIsStraight = false
+    @State private var midStops: [(name: String, coord: CLLocationCoordinate2D)] = []
+    @State private var stopCount = 0
     @State private var loading = true
 
     private var boardC: CLLocationCoordinate2D? {
@@ -50,7 +52,14 @@ struct RouteMapView: View {
             }
             if let l = busLine {
                 MapPolyline(l).stroke(color.opacity(0.85),
-                                      style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round, dash: busIsStraight ? [8, 8] : []))
+                                      style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
+            }
+            ForEach(Array(midStops.enumerated()), id: \.offset) { _, st in
+                Annotation(st.name, coordinate: st.coord) {
+                    Circle().fill(Color.white).frame(width: 9, height: 9)
+                        .overlay(Circle().stroke(color, lineWidth: 2.5))
+                }
+                .annotationTitles(.hidden)
             }
             if let l = walkOut {
                 MapPolyline(l).stroke(Color.blue, style: StrokeStyle(lineWidth: 4, lineCap: .round, dash: [1, 7]))
@@ -102,8 +111,7 @@ struct RouteMapView: View {
                 }
             }
             // バスの線は推定だと分かるように
-            Label("バスが走る道は、まだ地図に出していません（乗る所と降りる所の印だけ）。",
-                  systemImage: "info.circle")
+            Label(lineNote, systemImage: "info.circle")
                 .font(.caption2).foregroundStyle(.secondary)
             Button(action: save) {
                 Label(saved ? "登録しました" : "この区間を一覧に登録", systemImage: saved ? "checkmark" : "plus")
@@ -114,6 +122,14 @@ struct RouteMapView: View {
         }
         .padding(16)
         .background(Color(.secondarySystemGroupedBackground))
+    }
+
+    private var lineNote: String {
+        if loading { return "バスの通る停留所を調べています…" }
+        if busLine != nil {
+            return "バスの線は、\(plan.bus?.company.label ?? "")のサイトにある停留所の順番どおりに、停留所の間をつないだ線です（途中\(max(0, stopCount - 2))停留所）。道の曲がり方までは合っていません。"
+        }
+        return "バスの通る停留所が取れなかったので、線は出していません（乗る所と降りる所の印だけ）。"
     }
 
     private func step(_ icon: String, _ tint: Color, _ text: String) -> some View {
@@ -130,6 +146,18 @@ struct RouteMapView: View {
         async let c = Self.route(alightC, destC, .walking)
         walkIn = await a
         walkOut = await c
+        // 会社のサイトから通る停留所の順番を取り、地図で位置を探して、順につなぐ
+        if let bus = plan.bus, let s = boardC, let e = alightC {
+            let trip = Trip(start: plan.board.stop, goal: plan.alight.stop)
+            let names = await RouteStops.names(for: bus, trip: trip)
+            stopCount = names.count
+            let located = await RouteStops.locate(names, first: s, last: e)
+            if located.count >= 2 {
+                let coords = located.map(\.coord)
+                busLine = MKPolyline(coordinates: coords, count: coords.count)
+                midStops = Array(located.dropFirst().dropLast())
+            }
+        }
         writeLog("地図", "行き方の地図: 歩き\(walkIn == nil ? "なし" : "あり")・歩き\(walkOut == nil ? "なし" : "あり")")
     }
 

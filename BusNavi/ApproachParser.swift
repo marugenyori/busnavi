@@ -65,6 +65,11 @@ enum ApproachParser {
                     a.nearStops = names
                 }
             }
+            // 「バスルートを表示」のリンク（通る停留所の一覧）
+            let blockHTML = bi < htmlBlocks.count ? htmlBlocks[bi] : (html ?? "")
+            if let link = first(#"(displayrouteinfo\?[^"'\s>]+)"#, in: blockHTML) {
+                a.routeLink = "https://real.kanachu.jp/pc/" + link.replacingOccurrences(of: "&amp;", with: "&")
+            }
             if bi < htmlBlocks.count, !names.isEmpty, let m = markers(in: htmlBlocks[bi], names: names) {
                 pending.append((out.count, m))
             }

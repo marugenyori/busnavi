@@ -172,6 +172,7 @@ struct Approach: Identifiable, Hashable, Codable {
     var waitingAt: String?     // まだ始発を出ていないときの始発の停留所（分かれば）
     var notDeparted: Bool?     // 始発を出る前
     var nearStops: [String]?   // 乗る停留所の手前の停留所（神奈中）。最後が乗る停留所
+    var routeLink: String?     // そのバスの通る停留所の一覧のページ（神奈中の「バスルートを表示」）
 
     /// 今から見て、あと何分か（時刻が分かっていれば時刻から計算し直す）
     func minutesLeft(now: Date = Date()) -> Int? {

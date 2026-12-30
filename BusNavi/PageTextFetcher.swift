@@ -60,6 +60,40 @@ final class PageTextFetcher: NSObject, WKNavigationDelegate {
         return text
     }
 
+    /// ページを読み込み、markers が出たら js（async 関数の中身）を走らせて結果を返す
+    func run(_ url: URL, markers: [String], js: String, timeout: Double = 15) async -> Any? {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        if let r = await Self.rules() { config.userContentController.add(r) }
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+        wv.navigationDelegate = self
+        wv.alpha = 0.01
+        wv.isUserInteractionEnabled = false
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.windows.first }
+            .first
+        window?.insertSubview(wv, at: 0)
+        webView = wv
+        defer {
+            wv.stopLoading()
+            wv.removeFromSuperview()
+            webView = nil
+        }
+        wv.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15))
+        let start = Date()
+        while Date().timeIntervalSince(start) < timeout {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if loadError != nil { return nil }
+            let r = try? await wv.evaluateJavaScript("document.body ? document.body.innerText : ''")
+            let text = (r as? String) ?? ""
+            if markers.contains(where: { text.contains($0) }) {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                return try? await wv.callAsyncJavaScript(js, arguments: [:], in: nil, contentWorld: .page)
+            }
+        }
+        return nil
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         finish(nil)
     }
