@@ -258,7 +258,20 @@ final class RouteModel: ObservableObject {
         let catchable = all
             .filter { ($0.minutesLeft() ?? 0) >= board.walkMinutes }
             .sorted { ($0.minutesLeft() ?? 9999) < ($1.minutesLeft() ?? 9999) }
-        plan.bus = catchable.first
+        // 乗る所と降りる所の距離に対して、バスの乗っている時間が短すぎるものは、停留所の取り違えなので外す
+        let ok = catchable.filter { a in
+            guard let s = board.stop.coordinate, let e = alight.stop.coordinate,
+                  let d = a.departAt, let ar = a.arriveAt else { return true }
+            let meters = CLLocation(latitude: s.latitude, longitude: s.longitude)
+                .distance(from: CLLocation(latitude: e.latitude, longitude: e.longitude))
+            let minutes = max(1, ar.timeIntervalSince(d) / 60)
+            if meters > max(2000, minutes * 450) {
+                writeLog("探す", "距離と時間が合わないので外す: \(board.stop.name)→\(alight.stop.name) 直線\(Int(meters))m を\(Int(minutes))分（\(a.route ?? "")）")
+                return false
+            }
+            return true
+        }
+        plan.bus = ok.first
         if let b = plan.bus, let arr = b.arriveAt {
             plan.arriveAt = arr.addingTimeInterval(Double(alight.walkMinutes) * 60)
         }
@@ -327,12 +340,17 @@ final class RouteModel: ObservableObject {
                 if close.count <= 2 { matches = close.values.flatMap { $0 } }
             }
             if matches.isEmpty { unmatched.append(raw); continue }
-            // 同じ名前が別の市にもあるときは、市区が合うものを選ぶ
+            // 同じ名前の停留所がほかの市区にもあるので、地図の住所の市区と一覧の市区が合うものだけにする。
+            // 合わないものは別の停留所なので使わない（例: 戸塚駅そばの「矢沢」と栄区の「矢沢」）
+            let address = (pm.title ?? "") + place
             let local = matches.filter { e in
                 guard let a = e.stop.area else { return true }
-                return place.isEmpty || a.contains(pm.locality ?? "@") || place.contains(a)
+                return address.isEmpty || address.contains(Self.wardKey(a))
             }
-            for e in (local.isEmpty ? matches : local) where !seen.contains(e.stop.id) {
+            if local.isEmpty {
+                writeLog("地図", "名前は合うが市区が違うので使わない: \(raw)（地図: \(address.prefix(40))／一覧: \(matches.compactMap { $0.stop.area }.joined(separator: ",")))")
+            }
+            for e in local where !seen.contains(e.stop.id) {
                 seen.insert(e.stop.id)
                 var st = e.stop
                 st.lat = pm.coordinate.latitude
@@ -347,6 +365,12 @@ final class RouteModel: ObservableObject {
         writeLog("地図", "地図の場所 \(items.count)件のうち、停留所に合ったもの \(out.count)件（一覧 \(directory.entries.count)件）")
         out.sort { $0.meters < $1.meters }
         return Array(out.prefix(limit))
+    }
+
+    /// 「横浜市栄区」→「栄区」、「鎌倉市」→「鎌倉市」（住所と比べるための市区の名前）
+    static func wardKey(_ area: String) -> String {
+        if let r = area.range(of: "市"), area.hasSuffix("区") { return String(area[r.upperBound...]) }
+        return area
     }
 
     static func cleanStopName(_ s: String) -> String {
