@@ -102,9 +102,7 @@ struct RouteMapView: View {
                 }
             }
             // バスの線は推定だと分かるように
-            Label(busIsStraight
-                  ? "バスの線は、乗る所と降りる所を直線で結んだだけです。実際に走る道は違います。"
-                  : "バスの線は、車の道順から推した線です（推定）。実際に走る道とは違うことがあります。",
+            Label("バスが走る道は、まだ地図に出していません（乗る所と降りる所の印だけ）。",
                   systemImage: "info.circle")
                 .font(.caption2).foregroundStyle(.secondary)
             Button(action: save) {
@@ -127,19 +125,12 @@ struct RouteMapView: View {
 
     private func loadLines() async {
         defer { loading = false }
+        // バスの区間は、車の道順で推すと実際と違うので線を引かない（乗る所と降りる所の印だけ）
         async let a = Self.route(originC, boardC, .walking)
-        async let b = Self.route(boardC, alightC, .automobile)
         async let c = Self.route(alightC, destC, .walking)
         walkIn = await a
-        let bus = await b
         walkOut = await c
-        if let bus {
-            busLine = bus
-        } else if let s = boardC, let e = alightC {
-            busLine = MKPolyline(coordinates: [s, e], count: 2)
-            busIsStraight = true
-        }
-        writeLog("地図", "行き方の地図: 歩き\(walkIn == nil ? "なし" : "あり")・バス\(busIsStraight ? "直線" : (busLine == nil ? "なし" : "道なり(推定)"))・歩き\(walkOut == nil ? "なし" : "あり")")
+        writeLog("地図", "行き方の地図: 歩き\(walkIn == nil ? "なし" : "あり")・歩き\(walkOut == nil ? "なし" : "あり")")
     }
 
     private static func route(_ from: CLLocationCoordinate2D?, _ to: CLLocationCoordinate2D?, _ type: MKDirectionsTransportType) async -> MKPolyline? {
