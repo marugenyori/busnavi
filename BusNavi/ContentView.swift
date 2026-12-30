@@ -366,17 +366,23 @@ struct Countdown: View {
 
     var body: some View {
         if a.isSoon {
-            Text("まもなく")
+            Text("まもなく来る")
                 .font(.system(size: size * 0.5, weight: .bold, design: .rounded))
                 .foregroundStyle(.red)
         } else if let m = a.minutesLeft() {
+            // 「あと13分で来る」: バスが乗る停留所に来るまでの時間だと分かるように
             HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text("あと")
+                    .font(.system(size: size * 0.4, weight: .semibold, design: .rounded))
                 Text("\(m)")
                     .font(.system(size: size, weight: .bold, design: .rounded).monospacedDigit())
-                Text("分")
+                Text("分で来る")
                     .font(.system(size: size * 0.4, weight: .semibold, design: .rounded))
             }
+            .lineLimit(1)
+            .minimumScaleFactor(0.6)
             .foregroundStyle(a.urgencyColor)
+            .accessibilityElement(children: .combine)
         } else {
             Text("—").font(.system(size: size * 0.6, weight: .bold, design: .rounded)).foregroundStyle(.secondary)
         }
@@ -406,7 +412,7 @@ struct NextBusCard: View {
                         .lineLimit(2).minimumScaleFactor(0.8)
                 }
                 Spacer(minLength: 8)
-                Countdown(a: a, size: 52)
+                Countdown(a: a, size: 46)
             }
             StopLine(a: a)
             Divider()
@@ -446,8 +452,8 @@ struct BusRow: View {
     let a: Approach
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            Countdown(a: a, size: 30)
-                .frame(width: 64, alignment: .trailing)
+            Countdown(a: a, size: 26)
+                .frame(width: 112, alignment: .trailing)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     CompanyBadge(company: a.company)

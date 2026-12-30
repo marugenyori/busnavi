@@ -109,8 +109,9 @@ struct RouteMapView: View {
                     Image(systemName: "arrow.right").font(.caption.weight(.bold)).foregroundStyle(.tertiary)
                         .padding(.top, 22)
                     StopBox(label: "降りる", name: plan.alight.stop.name, time: "\(hm(b.arriveAt))着",
-                            walk: plan.alight.walkMinutes > 0 ? "そこから歩いて\(plan.alight.walkMinutes)分" : nil, tint: .red)
+                            walk: plan.alight.walkMinutes > 0 ? "そこから歩いて\(plan.alight.walkMinutes)分" + (plan.alight.estimated ? "（目安）" : "") : nil, tint: .red)
                 }
+                ArrivalLine(plan: plan, destTitle: dest?.title ?? "")
             }
             // バスの線は推定だと分かるように
             Label(lineNote, systemImage: "info.circle")

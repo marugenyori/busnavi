@@ -837,11 +837,9 @@ struct RoutePlanCard: View {
                     Image(systemName: "arrow.right").font(.caption.weight(.bold)).foregroundStyle(.tertiary)
                         .padding(.top, 22)
                     StopBox(label: "降りる", name: plan.alight.stop.name, time: "\(hm(b.arriveAt))着",
-                            walk: showsWalkToDest && plan.alight.walkMinutes > 0 ? "そこから歩いて\(plan.alight.walkMinutes)分" : nil, tint: .red)
+                            walk: plan.alight.walkMinutes > 0 ? "そこから歩いて\(plan.alight.walkMinutes)分" + (plan.alight.estimated ? "（目安）" : "") : nil, tint: .red)
                 }
-                if showsWalkToDest, let arr = plan.arriveAt {
-                    Text("\(destTitle)に \(hm(arr)) ごろ着").font(.subheadline.weight(.bold))
-                }
+                ArrivalLine(plan: plan, destTitle: destTitle)
             }
             HStack(spacing: 18) {
                 if let onMap {
@@ -891,5 +889,31 @@ struct StopBox: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(.tertiarySystemGroupedBackground)))
+    }
+}
+
+
+/// 目的地に着く時刻（バスを降りてからの歩きも足す）
+struct ArrivalLine: View {
+    let plan: RouteModel.Plan
+    let destTitle: String
+    private func hm(_ d: Date?) -> String { d?.formatted(date: .omitted, time: .shortened) ?? "--:--" }
+
+    var body: some View {
+        if let b = plan.bus, let busArr = b.arriveAt {
+            let walk = plan.alight.walkMinutes
+            let arr = plan.arriveAt ?? busArr.addingTimeInterval(Double(walk) * 60)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "flag.checkered").foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("\(destTitle.isEmpty ? "目的地" : destTitle)に \(hm(arr)) ごろ着")
+                        .font(.subheadline.weight(.bold))
+                    if walk > 0 {
+                        Text("バス \(hm(busArr))着 ＋ 歩いて\(walk)分" + (plan.alight.estimated ? "（歩きは目安）" : ""))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
     }
 }
