@@ -1,0 +1,36 @@
+name: busdata
+# 国土数値情報（バス停留所 P11・バスルート N07、2022年度、CC BY 4.0）を取ってきて、アプリ用の小さなJSONにする
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "作ったJSONをリポジトリに入れる"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: busdata
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: 取ってくる
+        run: |
+          mkdir -p raw && cd raw
+          curl -fsSL -o p11.zip https://nlftp.mlit.go.jp/ksj/gml/data/P11/P11-22/P11-22_14_SHP.zip
+          curl -fsSL -o n07.zip https://nlftp.mlit.go.jp/ksj/gml/data/N07/N07-22/N07-22_14_SHP.zip
+          unzip -oq p11.zip -d p11 && unzip -oq n07.zip -d n07
+          find . -type f | head -50
+      - name: JSONにする
+        run: python3 .github/scripts/build_busdata.py raw BusNavi/Data
+      - name: リポジトリに入れる
+        if: inputs.commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add BusNavi/Data
+          git commit -m "バスの停留所と路線のデータ（国土数値情報 2022年度）を更新" || echo "変更なし"
+          git push
