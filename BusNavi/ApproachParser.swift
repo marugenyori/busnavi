@@ -106,6 +106,8 @@ enum ApproachParser {
             guard body.contains("予定時刻") else { continue }
             // 降りる停留所の名前が「着」の欄にないバスは、この区間を走らないので外す
             let flat = nameKey(body)
+            // 「乗り換え：あり」は乗り換えが要る行き方なので外す（直通だけを出す）
+            if flat.contains("乗り換え:あり") || flat.contains("乗換:あり") || flat.contains("乗り換え：あり") { continue }
             guard let goalAt = flat.range(of: "着" + goalKey) ?? flat.range(of: goalKey, options: .backwards) else { continue }
             var a = Approach(company: company, tripID: trip.id, from: trip.from, to: trip.to)
             let prevLines = parts[i - 1].components(separatedBy: .newlines)
