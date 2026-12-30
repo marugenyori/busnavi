@@ -50,8 +50,8 @@ enum RouteStops {
         det.click();
         for (let i = 0; i < 20; i++) { await sleep(200); if (document.body.innerText.includes('乗車区間')) break; }
         // 途中の停留所を開くボタン（「系統」の欄の近くにある # のリンク）
-        const box = [...document.querySelectorAll('*')].find(e => e.children.length > 0 && /系統\s*:/.test(e.textContent) && e.querySelector('a[href="#"]'));
-        const more = box ? box.querySelector('a[href="#"]') : null;
+        const p = [...document.querySelectorAll('p')].find(e => /^\s*系統\s*:/.test(e.textContent));
+        const more = p && p.parentElement ? p.parentElement.querySelector('a[href="#"]') : null;
         if (more) more.click();
         for (let i = 0; i < 20; i++) {
           await sleep(200);
