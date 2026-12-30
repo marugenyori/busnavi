@@ -687,7 +687,7 @@ struct TripsView: View {
                 } header: {
                     Text("デバッグ")
                 } footer: {
-                    Text("うまく出ないときの手がかりです。記録はコピーやファイルで送れます。")
+                    Text("うまく出ないときの手がかりです。記録はコピーやファイルで送れます。\n\n\(BusData.credit)（CC BY 4.0）。")
                 }
             }
             .navigationTitle("登録した区間")

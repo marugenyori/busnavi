@@ -33,6 +33,7 @@ struct StopRef: Codable, Hashable, Identifiable {
     var kanachuNo: String?    // 神奈中バスロケの停留所番号
     var enodenName: String?   // 江ノ電バスナビでの停留所名
     var naviNames: [String: String]?   // 相鉄・小田急のバスナビでの停留所名（会社 → 名前）
+    var routes: [String: [String]]?    // そこを通る系統（会社 → 系統）。国土数値情報のデータから
     var lat: Double?          // 地図で見つけたときの位置（目的地検索で使う）
     var lng: Double?
     var id: String {
@@ -44,6 +45,11 @@ struct StopRef: Codable, Hashable, Identifiable {
          naviNames: [String: String]? = nil, lat: Double? = nil, lng: Double? = nil) {
         self.name = name; self.area = area; self.kanachuNo = kanachuNo; self.enodenName = enodenName
         self.naviNames = naviNames; self.lat = lat; self.lng = lng
+    }
+
+    /// その会社でこの停留所を通る系統（データがなければ nil）
+    func routes(_ c: Company) -> Set<String>? {
+        routes?[c.rawValue].map { Set($0.map(BusData.routeKey)) }
     }
 
     /// その会社のバスナビでの名前

@@ -17,6 +17,8 @@ struct RouteMapView: View {
     @State private var busIsStraight = false
     @State private var midStops: [(name: String, coord: CLLocationCoordinate2D)] = []
     @State private var stopCount = 0
+    @State private var roadSegments = 0
+    @State private var totalSegments = 0
     @State private var loading = true
 
     private var boardC: CLLocationCoordinate2D? {
@@ -127,7 +129,11 @@ struct RouteMapView: View {
     private var lineNote: String {
         if loading { return "バスの通る停留所を調べています…" }
         if busLine != nil {
-            return "バスの線は、\(plan.bus?.company.label ?? "")のサイトにある停留所の順番どおりに、停留所の間をつないだ線です（途中\(max(0, stopCount - 2))停留所）。道の曲がり方までは合っていません。"
+            let company = plan.bus?.company.label ?? ""
+            if roadSegments == totalSegments {
+                return "バスの線は、\(company)のサイトの停留所の順番どおりに、路線の道に沿ってつないだ線です（途中\(max(0, stopCount - 2))停留所）。\(BusData.credit)。"
+            }
+            return "バスの線は、\(company)のサイトの停留所の順番どおりにつないだ線です。\(totalSegments)区間のうち\(roadSegments)区間は路線の道に沿い、残りはまっすぐつないでいます。\(BusData.credit)。"
         }
         return "バスの通る停留所が取れなかったので、線は出していません（乗る所と降りる所の印だけ）。"
     }
@@ -151,10 +157,12 @@ struct RouteMapView: View {
             let trip = Trip(start: plan.board.stop, goal: plan.alight.stop)
             let names = await RouteStops.names(for: bus, trip: trip)
             stopCount = names.count
-            let located = await RouteStops.locate(names, first: s, last: e)
+            let located = RouteStops.locate(names, company: bus.company, first: s, last: e)
             if located.count >= 2 {
-                let coords = located.map(\.coord)
-                busLine = MKPolyline(coordinates: coords, count: coords.count)
+                let line = RouteStops.roadLine(located.map(\.coord), company: bus.company)
+                busLine = MKPolyline(coordinates: line.coords, count: line.coords.count)
+                roadSegments = line.onRoad
+                totalSegments = located.count - 1
                 midStops = Array(located.dropFirst().dropLast())
             }
         }

@@ -76,43 +76,42 @@ enum RouteStops {
         return Array(list[i...j])
     }
 
-    // MARK: - 位置
+    // MARK: - 位置と道
 
-    private static var cache: [String: CLLocationCoordinate2D] = [:]
-
-    /// 停留所の名前を、地図で順に探す（前の停留所の近くにあるものを選ぶ）
-    static func locate(_ names: [String], first: CLLocationCoordinate2D?, last: CLLocationCoordinate2D?) async -> [(name: String, coord: CLLocationCoordinate2D)] {
-        guard names.count > 2, var prev = first else { return [] }
+    /// 停留所の名前を、国土数値情報の停留所の位置で順に探す（前の停留所に近いものを選ぶ）
+    static func locate(_ names: [String], company: Company, first: CLLocationCoordinate2D?, last: CLLocationCoordinate2D?) -> [(name: String, coord: CLLocationCoordinate2D)] {
+        guard names.count >= 2, var prev = first else { return [] }
         var out: [(String, CLLocationCoordinate2D)] = []
         for (i, n) in names.enumerated() {
-            if i == 0, let f = first { out.append((n, f)); continue }
+            if i == 0 { out.append((n, prev)); continue }
             if i == names.count - 1, let l = last { out.append((n, l)); continue }
-            if let c = cache[n] {
-                out.append((n, c)); prev = c; continue
-            }
-            let req = MKLocalSearch.Request()
-            req.naturalLanguageQuery = "\(n) バス停"
-            req.region = MKCoordinateRegion(center: prev, latitudinalMeters: 4000, longitudinalMeters: 4000)
-            req.resultTypes = .pointOfInterest
-            let items = (try? await MKLocalSearch(request: req).start().mapItems) ?? []
             let here = CLLocation(latitude: prev.latitude, longitude: prev.longitude)
-            let want = RouteModel.cleanStopName(n)
-            // 名前が合うもののうち、前の停留所にいちばん近いもの（2km以内）
-            let named = items.filter { RouteModel.cleanStopName($0.name ?? "").hasPrefix(want) }
-            let best = named.min {
-                CLLocation(latitude: $0.placemark.coordinate.latitude, longitude: $0.placemark.coordinate.longitude).distance(from: here)
-                    < CLLocation(latitude: $1.placemark.coordinate.latitude, longitude: $1.placemark.coordinate.longitude).distance(from: here)
-            }
-            if let b = best {
-                let c = b.placemark.coordinate
-                if CLLocation(latitude: c.latitude, longitude: c.longitude).distance(from: here) < 2000 {
-                    cache[n] = c
-                    out.append((n, c))
-                    prev = c
-                }
+            let cands = BusData.shared.named(n, company: company)
+            if let best = cands.min(by: { $0.location.distance(from: here) < $1.location.distance(from: here) }),
+               best.location.distance(from: here) < 3000 {
+                out.append((n, best.coord))
+                prev = best.coord
             }
         }
-        writeLog("路線", "地図で位置が分かった停留所: \(out.count)/\(names.count)")
+        writeLog("路線", "位置が分かった停留所: \(out.count)/\(names.count)")
         return out
+    }
+
+    /// 停留所を順に、路線の道に沿ってつなぐ。道が見つからない区間はまっすぐつなぐ
+    static func roadLine(_ stops: [CLLocationCoordinate2D], company: Company) -> (coords: [CLLocationCoordinate2D], onRoad: Int) {
+        guard stops.count >= 2 else { return (stops, 0) }
+        let g = BusData.shared.graph(company)
+        var out: [CLLocationCoordinate2D] = [stops[0]]
+        var onRoad = 0
+        for i in 1..<stops.count {
+            if let p = g?.path(stops[i - 1], stops[i]) {
+                out += p.dropFirst()
+                onRoad += 1
+            } else {
+                out.append(stops[i])
+            }
+        }
+        writeLog("路線", "道に沿ってつないだ区間: \(onRoad)/\(stops.count - 1)")
+        return (out, onRoad)
     }
 }

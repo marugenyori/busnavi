@@ -162,9 +162,16 @@ final class RouteModel: ObservableObject {
 
         var pairs: [(NearStop, NearStop)] = []
         for b in boards { for a in alights where b.stop != a.stop {
-            if !Trip(start: b.stop, goal: a.stop).companies.isEmpty { pairs.append((b, a)) }
+            // 同じ会社の同じ系統が、乗る停留所と降りる停留所の両方を通るものだけ（路線のデータで計算）
+            let t = Trip(start: b.stop, goal: a.stop)
+            if t.companies.contains(where: { Self.shares(b.stop, a.stop, $0) }) { pairs.append((b, a)) }
         } }
-        if pairs.isEmpty { note = "同じ会社のバスが走る組み合わせがありません（乗り換えが要ります）"; return }
+        writeLog("探す", "同じ系統が通る組み合わせ: \(pairs.map { "\($0.0.stop.name)→\($0.1.stop.name)" }.joined(separator: ", "))")
+        if pairs.isEmpty {
+            note = "歩いて行ける停留所どうしを、同じ系統のバスで結ぶ行き方はありません（乗り換えが要ります）"
+            await findFarthest(boards: boards, dest: dest, checked: Set(alights.map(\.stop.id)), directory: directory)
+            return
+        }
         writeLog("探す", "\(origin.title) → \(dest.title): \(pairs.count)通りを調べます")
         progress = (0, pairs.count)
         let started = Date()
@@ -205,9 +212,11 @@ final class RouteModel: ObservableObject {
         lookingFarther = true
         defer { lookingFarther = false }
         // 目的地に近い順に、4kmまでの停留所を候補にする
-        let around = await Self.nearbyStops(goal, radius: 4000, limit: 40, directory: directory)
-            .filter { !checked.contains($0.stop.id) }
         let starts = Array(boards.prefix(3))
+        // 目的地のまわり4kmの停留所のうち、乗る停留所と同じ系統が通るものだけ（路線のデータで計算）
+        let around = await Self.nearbyStops(goal, radius: 4000, limit: 60, directory: directory)
+            .filter { g in !checked.contains(g.stop.id) && starts.contains { b in
+                Trip(start: b.stop, goal: g.stop).companies.contains { Self.shares(b.stop, g.stop, $0) } } }
         writeLog("探す", "近づける所を探します: 候補\(around.count)か所")
         var i = 0
         let batch = 6
@@ -217,7 +226,7 @@ final class RouteModel: ObservableObject {
             var pairs: [(NearStop, NearStop, Double)] = []
             for g in group {
                 let alight = NearStop(stop: g.stop, walkMinutes: Int((g.meters * 1.3 / 80).rounded(.up)), meters: g.meters * 1.3, estimated: true)
-                for b in starts where b.stop != g.stop && !Trip(start: b.stop, goal: g.stop).companies.isEmpty {
+                for b in starts where b.stop != g.stop && Trip(start: b.stop, goal: g.stop).companies.contains(where: { Self.shares(b.stop, g.stop, $0) }) {
                     pairs.append((b, alight, g.meters))
                 }
             }
@@ -253,6 +262,13 @@ final class RouteModel: ObservableObject {
             if !r.found.isEmpty { plan.status[c] = "直通あり"; all += r.found }
             else if r.text == nil { plan.status[c] = "確かめられませんでした" }
             else { plan.status[c] = "直通なし" }
+        }
+        // 路線のデータで、両方の停留所を通る系統のバスだけにする（系統の名前が分かるとき）
+        all = all.filter { a in
+            guard let r = a.route, let shared = sharedRoutes(board.stop, alight.stop, a.company), !shared.isEmpty else { return true }
+            if shared.contains(BusData.routeKey(r)) { return true }
+            writeLog("探す", "系統が合わないので外す: \(a.company.label) \(r)（\(board.stop.name)→\(alight.stop.name) を通る系統: \(shared.sorted().joined(separator: ",")))")
+            return false
         }
         // 停留所まで歩いて間に合うバスのうち、いちばん早いもの
         let catchable = all
@@ -312,68 +328,46 @@ final class RouteModel: ObservableObject {
         }
     }
 
-    /// 場所のまわりのバス停を、停留所の一覧と名前で突き合わせる
+    /// 場所のまわりの停留所。国土数値情報の停留所の位置から探し、会社のサイトの停留所に結び付ける
     static func nearbyStops(_ center: CLLocationCoordinate2D, radius: Double, limit: Int = 8, directory: StopDirectory)
         async -> [(stop: StopRef, meters: Double)] {
-        let items = await transitItems(center, radius: radius)
-        let here = CLLocation(latitude: center.latitude, longitude: center.longitude)
-        // 一覧を、整えた名前で引けるようにしておく
-        var byName: [String: [StopDirectory.Entry]] = [:]
-        for e in directory.entries {
-            var names = Set([cleanStopName(e.stop.name)])
-            if let n = e.stop.enodenName { names.insert(cleanStopName(n)) }
-            for n in (e.stop.naviNames ?? [:]).values { names.insert(cleanStopName(n)) }
-            for n in names { byName[n, default: []].append(e) }
-        }
-        var out: [(stop: StopRef, meters: Double)] = []
+        let data = BusData.shared.near(center, radius: radius)
         var seen = Set<String>()
-        var unmatched: [String] = []
-        for it in items {
-            guard let raw = it.name else { continue }
-            let name = cleanStopName(raw)
-            let pm = it.placemark
-            let place = (pm.locality ?? "") + (pm.subLocality ?? "")
-            var matches = byName[name] ?? []
-            if matches.isEmpty {
-                // 「〜入口」「〜前」などがあるかないかの違いは、どちらかがもう片方を含んでいれば同じとみなす
-                let close = byName.filter { k, _ in k.count >= 3 && name.count >= 3 && (name.hasPrefix(k) || k.hasPrefix(name)) }
-                if close.count <= 2 { matches = close.values.flatMap { $0 } }
-            }
-            if matches.isEmpty { unmatched.append(raw); continue }
-            // 同じ名前の停留所がほかの市区にもあるので、地図の住所の市区と一覧の市区が合うものだけにする。
-            // 合わないものは別の停留所なので使わない（例: 戸塚駅そばの「矢沢」と栄区の「矢沢」）
-            let address = (pm.title ?? "") + place
-            let local = matches.filter { e in
-                guard let a = e.stop.area else { return true }
-                return address.isEmpty || address.contains(Self.wardKey(a))
-            }
-            if local.isEmpty {
-                writeLog("地図", "名前は合うが市区が違うので使わない: \(raw)（地図: \(address.prefix(40))／一覧: \(matches.compactMap { $0.stop.area }.joined(separator: ",")))")
-            }
-            for e in local where !seen.contains(e.stop.id) {
-                seen.insert(e.stop.id)
-                var st = e.stop
-                st.lat = pm.coordinate.latitude
-                st.lng = pm.coordinate.longitude
-                let m = CLLocation(latitude: pm.coordinate.latitude, longitude: pm.coordinate.longitude).distance(from: here)
-                out.append((st, m))
-            }
+        var refs: [StopRef] = []
+        for (s, _) in data {
+            // 同じ会社・同じ名前（道の反対側など）は近いほうだけ
+            guard seen.insert("\(s.company.rawValue)|\(BusData.key(s.name))").inserted else { continue }
+            if let r = await BusData.shared.siteStop(s, directory: directory) { refs.append(r) }
+            if refs.count >= limit * 2 { break }
         }
-        if !unmatched.isEmpty {
-            writeLog("地図", "一覧と合わなかった地図の場所 \(unmatched.count)件: \(unmatched.prefix(15).joined(separator: " / "))")
+        let here = CLLocation(latitude: center.latitude, longitude: center.longitude)
+        let out = BusData.merge(refs).compactMap { r -> (stop: StopRef, meters: Double)? in
+            guard let c = r.coordinate else { return nil }
+            return (r, CLLocation(latitude: c.latitude, longitude: c.longitude).distance(from: here))
         }
-        writeLog("地図", "地図の場所 \(items.count)件のうち、停留所に合ったもの \(out.count)件（一覧 \(directory.entries.count)件）")
-        out.sort { $0.meters < $1.meters }
+        .sorted { $0.meters < $1.meters }
+        writeLog("データ", "まわり\(Int(radius))mの停留所: \(out.prefix(limit).map { "\($0.stop.name)[\($0.stop.companies.map(\.label).joined(separator: "・"))]" }.joined(separator: ", "))")
         return Array(out.prefix(limit))
     }
 
+    /// 2つの停留所を、同じ会社の同じ系統が通るか（系統のデータがないときは通るとみなす）
+    nonisolated static func shares(_ a: StopRef, _ b: StopRef, _ c: Company) -> Bool {
+        guard let ra = a.routes(c), let rb = b.routes(c), !ra.isEmpty, !rb.isEmpty else { return true }
+        return !ra.isDisjoint(with: rb)
+    }
+
+    nonisolated static func sharedRoutes(_ a: StopRef, _ b: StopRef, _ c: Company) -> Set<String>? {
+        guard let ra = a.routes(c), let rb = b.routes(c), !ra.isEmpty, !rb.isEmpty else { return nil }
+        return ra.intersection(rb)
+    }
+
     /// 「横浜市栄区」→「栄区」、「鎌倉市」→「鎌倉市」（住所と比べるための市区の名前）
-    static func wardKey(_ area: String) -> String {
+    nonisolated static func wardKey(_ area: String) -> String {
         if let r = area.range(of: "市"), area.hasSuffix("区") { return String(area[r.upperBound...]) }
         return area
     }
 
-    static func cleanStopName(_ s: String) -> String {
+    nonisolated static func cleanStopName(_ s: String) -> String {
         var t = ApproachParser.normalize(s)
         for w in ["バス停留所", "バス停", "停留所", "(バス)", "バス乗り場", "バスのりば"] {
             t = t.replacingOccurrences(of: w, with: "")
@@ -691,18 +685,11 @@ struct PointField: View {
         writeLog("探す", "\(allowHere ? "出発地" : "目的地")を選んだ: \(p.title)（\(kindLabel(p))）")
     }
 
-    /// バス停を選んだら、地図でそのバス停の位置も探しておく（近づける所を探すのに使う）
+    /// バス停を選んだら、国土数値情報のデータからそのバス停の位置と系統を付ける
     private func chooseStop(_ stop: StopRef) async {
-        var coord = stop.coordinate
-        if coord == nil {
-            let req = MKLocalSearch.Request()
-            req.naturalLanguageQuery = "\(stop.name) バス停"
-            req.region = MKCoordinateRegion(center: CLLocationCoordinate2D(latitude: 35.37, longitude: 139.53),
-                                            latitudinalMeters: 60_000, longitudinalMeters: 60_000)
-            coord = try? await MKLocalSearch(request: req).start().mapItems.first?.placemark.coordinate
-            writeLog("地図", "バス停の位置 \(stop.name): " + (coord.map { String(format: "%.4f, %.4f", $0.latitude, $0.longitude) } ?? "見つからず"))
-        }
-        choose(RoutePoint(kind: .stop, title: stop.name, coordinate: coord, stop: stop))
+        let located = await BusData.shared.locate(stop)
+        writeLog("データ", "バス停の位置 \(stop.name): " + (located.coordinate.map { String(format: "%.4f, %.4f", $0.latitude, $0.longitude) } ?? "決められず"))
+        choose(RoutePoint(kind: .stop, title: stop.name, coordinate: located.coordinate, stop: located))
     }
 
     private func choosePlace(_ c: MKLocalSearchCompletion) async {
