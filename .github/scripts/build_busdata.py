@@ -40,7 +40,23 @@ if routes:
     print("N07 sample:", json.dumps(routes[0]["properties"], ensure_ascii=False), routes[0]["geometry"]["type"])
 
 # ---- 停留所 ----
-# プロパティの名前は版で違うので、値から見分ける: 名前は最初の文字列、事業者は4社の名前を含む値、系統はそれ以外の文字列
+# P11_001 = 停留所名、P11_002 = 事業者名（1件に1社）、P11_003_xx = 系統（「船05,船19」のように並ぶ。「港87・88」は港87と港88）
+import re
+def expand(route_text):
+    out = set()
+    for r in re.split(r"[,、，]", route_text):
+        r = r.strip()
+        if not r:
+            continue
+        m = re.match(r"^(\D*)(\d+)((?:・\d+)+)$", r)
+        if m:
+            out.add(m.group(1) + m.group(2))
+            for n in m.group(3).split("・")[1:]:
+                out.add(m.group(1) + n)
+        else:
+            out.add(r)
+    return out
+
 out_stops = []
 opcount = collections.Counter()
 for f in stops:
@@ -48,27 +64,16 @@ for f in stops:
     g = f["geometry"]
     if not g or g["type"] != "Point":
         continue
+    code = op_of(str(p.get("P11_002") or ""))
+    if not code:
+        continue
     lon, lat = g["coordinates"][:2]
-    items = list(p.items())
-    name = str(items[0][1]) if items else ""
-    entries = collections.defaultdict(set)  # 会社 → 系統
-    # P11 v3 は 事業者名(…_003_x) と 系統(…_004_x) が同じ番号で並ぶ。番号ごとに組にする
-    ops_by_idx, routes_by_idx = {}, {}
-    for k, v in items[1:]:
-        if v in (None, "", "0"):
-            continue
-        parts = k.split("_")
-        idx = parts[-1] if len(parts) >= 3 else "0"
-        code = op_of(str(v))
-        if code:
-            ops_by_idx[idx] = code
-        elif isinstance(v, str):
-            routes_by_idx.setdefault(idx, set()).add(v)
-    for idx, code in ops_by_idx.items():
-        entries[code] |= routes_by_idx.get(idx, set())
-    for code, rs in entries.items():
-        opcount[code] += 1
-        out_stops.append({"n": name, "o": code, "la": round(lat, 6), "lo": round(lon, 6), "r": sorted(rs)})
+    rs = set()
+    for k, v in p.items():
+        if k.startswith("P11_003") and v:
+            rs |= expand(str(v))
+    opcount[code] += 1
+    out_stops.append({"n": str(p.get("P11_001") or ""), "o": code, "la": round(lat, 6), "lo": round(lon, 6), "r": sorted(rs)})
 print("stops by operator:", dict(opcount))
 for s in out_stops:
     if s["n"] in ("矢沢", "本郷小学校前"):
