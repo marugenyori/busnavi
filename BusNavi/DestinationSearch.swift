@@ -331,6 +331,7 @@ final class RouteModel: ObservableObject {
     /// 場所のまわりの停留所。国土数値情報の停留所の位置から探し、会社のサイトの停留所に結び付ける
     static func nearbyStops(_ center: CLLocationCoordinate2D, radius: Double, limit: Int = 8, directory: StopDirectory)
         async -> [(stop: StopRef, meters: Double)] {
+        await BusData.shared.ready()
         let data = BusData.shared.near(center, radius: radius)
         var seen = Set<String>()
         var refs: [StopRef] = []

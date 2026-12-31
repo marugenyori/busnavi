@@ -97,21 +97,25 @@ enum RouteStops {
         return out
     }
 
-    /// 停留所を順に、路線の道に沿ってつなぐ。道が見つからない区間はまっすぐつなぐ
-    static func roadLine(_ stops: [CLLocationCoordinate2D], company: Company) -> (coords: [CLLocationCoordinate2D], onRoad: Int) {
-        guard stops.count >= 2 else { return (stops, 0) }
-        let g = BusData.shared.graph(company)
-        var out: [CLLocationCoordinate2D] = [stops[0]]
-        var onRoad = 0
-        for i in 1..<stops.count {
-            if let p = g?.path(stops[i - 1], stops[i]) {
-                out += p.dropFirst()
-                onRoad += 1
-            } else {
-                out.append(stops[i])
+    /// 停留所を順に、路線の道に沿ってつなぐ。道が見つからない区間はまっすぐつなぐ。
+    /// 重いので画面の処理とは別のところで動かす
+    static func roadLine(_ stops: [CLLocationCoordinate2D], company: Company) async -> (coords: [CLLocationCoordinate2D], onRoad: Int) {
+        let r = await Task.detached(priority: .userInitiated) { () -> ([CLLocationCoordinate2D], Int) in
+            guard stops.count >= 2 else { return (stops, 0) }
+            let g = RoadNet.shared.graph(company)
+            var out: [CLLocationCoordinate2D] = [stops[0]]
+            var onRoad = 0
+            for i in 1..<stops.count {
+                if let p = g?.path(stops[i - 1], stops[i]) {
+                    out += p.dropFirst()
+                    onRoad += 1
+                } else {
+                    out.append(stops[i])
+                }
             }
-        }
-        writeLog("路線", "道に沿ってつないだ区間: \(onRoad)/\(stops.count - 1)")
-        return (out, onRoad)
+            return (out, onRoad)
+        }.value
+        writeLog("路線", "道に沿ってつないだ区間: \(r.1)/\(max(0, stops.count - 1))")
+        return (r.0, r.1)
     }
 }

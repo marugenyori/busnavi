@@ -102,7 +102,8 @@ final class BoardModel: ObservableObject {
                 // 神奈中はHTMLに中身が書かれているので、WebViewを使わず直接読む（速い）
                 if let r = try? await HTMLText.fetch(j.url) {
                     let html = r.html, text = r.text
-                    let found = ApproachParser.parseKanachu(text, html: html, trip: j.trip)
+                    let trip = j.trip
+                    let found = await Task.detached(priority: .userInitiated) { ApproachParser.parseKanachu(text, html: html, trip: trip) }.value
                     if !found.isEmpty || text.contains("最終更新") || text.contains("ありません") {
                         var debug = text
                         // 位置が分からなかったときは、直すための手がかりとしてHTMLの一部も残す
@@ -115,11 +116,15 @@ final class BoardModel: ObservableObject {
                 }
                 // 読めなかったときだけWebViewで読み直す
                 let text = try await PageTextFetcher().fetchText(j.url, markers: ApproachParser.kanachuMarkers)
-                return Result(key: k, text: text, found: ApproachParser.parseKanachu(text, trip: j.trip))
+                let trip = j.trip
+                let found = await Task.detached(priority: .userInitiated) { ApproachParser.parseKanachu(text, trip: trip) }.value
+                return Result(key: k, text: text, found: found)
             case .enoden, .sotetsu, .odakyu:
                 // バスナビ（江ノ電・相鉄・小田急）はページを開いてからJavaScriptで中身を描くのでWebViewで読む
                 let text = try await PageTextFetcher().fetchText(j.url, markers: ApproachParser.enodenMarkers)
-                return Result(key: k, text: text, found: ApproachParser.parseEnoden(text, trip: j.trip, company: j.company))
+                let trip = j.trip, company = j.company
+                let found = await Task.detached(priority: .userInitiated) { ApproachParser.parseEnoden(text, trip: trip, company: company) }.value
+                return Result(key: k, text: text, found: found)
             }
         } catch {
             return Result(key: k, text: nil, found: [], error: error.localizedDescription)
@@ -218,7 +223,11 @@ struct ContentView: View {
             .sheet(isPresented: $showTrips) {
                 TripsView(board: board).environmentObject(store).environmentObject(directory)
             }
-            .task { await board.refresh(store.trips) }
+            .task {
+                // 停留所のデータは裏で先に読んでおく（使うときに待たないように）
+                Task { await BusData.shared.ready() }
+                await board.refresh(store.trips)
+            }
             .onReceive(timer) { _ in
                 guard scenePhase == .active else { return }
                 Task { await board.refresh(store.trips) }

@@ -8,6 +8,18 @@ import WebKit
 final class PageTextFetcher: NSObject, WKNavigationDelegate {
     private var webView: WKWebView?
 
+    /// 見えないWebViewを同時にたくさん開くと画面が固まるので、同時に開くのは3つまで
+    private static let maxOpen = 3
+    private static var openCount = 0
+    private static var waiting: [CheckedContinuation<Void, Never>] = []
+    private static func acquire() async {
+        if openCount < maxOpen { openCount += 1; return }
+        await withCheckedContinuation { waiting.append($0) }
+    }
+    private static func release() {
+        if waiting.isEmpty { openCount -= 1 } else { waiting.removeFirst().resume() }
+    }
+
     private var loadError: Error?
 
     /// 画像・フォント・動画は読まない（文字だけあればよいので速くする）
@@ -22,6 +34,8 @@ final class PageTextFetcher: NSObject, WKNavigationDelegate {
 
     /// markers のどれかが出てきたら、ページの読み込み完了を待たずにすぐ返す（最大 timeout 秒）
     func fetchText(_ url: URL, markers: [String], timeout: Double = 12) async throws -> String {
+        await Self.acquire()
+        defer { Self.release() }
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         if let r = await Self.rules() { config.userContentController.add(r) }
@@ -62,6 +76,8 @@ final class PageTextFetcher: NSObject, WKNavigationDelegate {
 
     /// ページを読み込み、markers が出たら js（async 関数の中身）を走らせて結果を返す
     func run(_ url: URL, markers: [String], js: String, timeout: Double = 15) async -> Any? {
+        await Self.acquire()
+        defer { Self.release() }
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         if let r = await Self.rules() { config.userContentController.add(r) }

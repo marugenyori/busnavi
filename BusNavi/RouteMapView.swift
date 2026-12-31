@@ -158,9 +158,10 @@ struct RouteMapView: View {
             let trip = Trip(start: plan.board.stop, goal: plan.alight.stop)
             let names = await RouteStops.names(for: bus, trip: trip)
             stopCount = names.count
+            await BusData.shared.ready()
             let located = RouteStops.locate(names, company: bus.company, first: s, last: e)
             if located.count >= 2 {
-                let line = RouteStops.roadLine(located.map(\.coord), company: bus.company)
+                let line = await RouteStops.roadLine(located.map(\.coord), company: bus.company)
                 busLine = MKPolyline(coordinates: line.coords, count: line.coords.count)
                 roadSegments = line.onRoad
                 totalSegments = located.count - 1
