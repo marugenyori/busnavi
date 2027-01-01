@@ -29,8 +29,24 @@ final class BoardModel: ObservableObject {
         var label = ""; var seconds: Double = 0; var error: String? = nil
     }
 
+    private var running: Task<Void, Never>?
+    private var runningIDs: [UUID] = []
+
+    /// 読み直す。引っぱって更新などの呼び出し元が途中で取り消されても、読み込みは最後まで続ける
     func refresh(_ trips: [Trip]) async {
-        guard !loading else { return }
+        if let r = running {
+            await r.value
+            // 読んでいる間に登録が変わったときだけ、もう一度読む
+            if runningIDs == trips.map(\.id) || running != nil { return }
+        }
+        let t = Task { @MainActor in await self.doRefresh(trips) }
+        running = t
+        runningIDs = trips.map(\.id)
+        await t.value
+        running = nil
+    }
+
+    private func doRefresh(_ trips: [Trip]) async {
         loading = true
         let started = Date()
         defer {
@@ -41,24 +57,38 @@ final class BoardModel: ObservableObject {
         writeLog("読込", "\(trips.count)区間・\(jobs.count)件を読みに行きます")
         var fresh: [String: [Approach]] = [:]
         var probs: [String: String] = [:]
+        let before = approaches
 
         // 全部いっしょに読みに行き、届いた順に画面に足していく
         await withTaskGroup(of: Result.self) { group in
             for j in jobs {
-                group.addTask { await Self.load(j) }
+                group.addTask {
+                    var r = await Self.load(j)
+                    // 読めなかったときは、少し待って1回だけ読み直す
+                    if r.text == nil {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        let again = await Self.load(j)
+                        if again.text != nil || r.error == nil { r = again }
+                    }
+                    return r
+                }
             }
             for await r in group {
                 writeLog("読込", String(format: "%@: %.1f秒、%@", r.label, r.seconds, r.text == nil ? "読めませんでした（\(r.error ?? "?")）" : "バス\(r.found.count)台"))
                 if let text = r.text { rawTexts[r.key] = text }
-                fresh[r.key] = r.found
                 if r.text == nil {
-                    probs[r.key] = "読み込めませんでした"
-                } else if r.found.isEmpty {
+                    // 読めなかった区間は、前の結果をそのまま残す（消さない）
+                    let hadOld = before.contains { Self.key(tripID: $0.tripID, $0.company) == r.key }
+                    probs[r.key] = "読み込めませんでした（\(r.error ?? "理由不明")）" + (hadOld ? "。前の結果を出しています" : "")
+                    continue
+                }
+                fresh[r.key] = r.found
+                if r.found.isEmpty {
                     probs[r.key] = (r.text ?? "").contains("見つかりません") ? "この区間を走るバスはありません" : "いま来るバスはありません"
                 } else {
                     probs[r.key] = nil
                 }
-                // 新しく読めた区間は差し替え、まだの区間は前の表示を残す
+                // 新しく読めた区間は差し替え、まだの区間と読めなかった区間は前の表示を残す
                 let doneTrips = Set(fresh.keys)
                 let kept = approaches.filter { !doneTrips.contains(Self.key(tripID: $0.tripID, $0.company)) }
                 approaches = (kept + fresh.values.flatMap { $0 })
@@ -66,15 +96,34 @@ final class BoardModel: ObservableObject {
                 problems = probs
             }
         }
-        // 登録から外した区間の古い表示は消す
+        problems = probs
+        // 登録から外した区間と、もう出てしまったバスの古い表示は消す
         let ids = Set(trips.map(\.id))
-        approaches.removeAll { !ids.contains($0.tripID) }
-        updatedAt = Date()
-        writeLog("読込", String(format: "読み終わり: %.1f秒、表示 %d台", Date().timeIntervalSince(started), approaches.count))
-        if let data = try? JSONEncoder().encode(approaches) {
+        let now = Date()
+        approaches.removeAll { !ids.contains($0.tripID) || ($0.departAt ?? now) < now.addingTimeInterval(-60) }
+        // 1件も読めなかったときは、更新した時刻を進めない（前の結果だと分かるように）
+        if !fresh.isEmpty { updatedAt = Date() }
+        writeLog("読込", String(format: "読み終わり: %.1f秒、読めた %d/%d件、表示 %d台", Date().timeIntervalSince(started), fresh.count, jobs.count, approaches.count))
+        if !fresh.isEmpty, let data = try? JSONEncoder().encode(approaches) {
             UserDefaults.standard.set(data, forKey: cacheKey)
             UserDefaults.standard.set(updatedAt, forKey: cacheTimeKey)
         }
+    }
+
+    /// 読めなかった理由を短い日本語にする
+    nonisolated static func reason(_ e: Error) -> String {
+        if e is CancellationError { return "読み込みが取り消されました" }
+        if let u = e as? URLError {
+            switch u.code {
+            case .cancelled: return "読み込みが取り消されました"
+            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed: return "通信がつながっていません"
+            case .timedOut: return "サイトの応答がありませんでした"
+            case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed: return "サイトにつながりませんでした"
+            case .badServerResponse: return "サイトがエラーを返しました"
+            default: return "通信エラー \(u.code.rawValue)"
+            }
+        }
+        return e.localizedDescription
     }
 
     static func key(tripID: UUID, _ c: Company) -> String { "\(tripID.uuidString)-\(c.rawValue)" }
@@ -100,7 +149,10 @@ final class BoardModel: ObservableObject {
             switch j.company {
             case .kanachu:
                 // 神奈中はHTMLに中身が書かれているので、WebViewを使わず直接読む（速い）
-                if let r = try? await HTMLText.fetch(j.url) {
+                var directError: Error?
+                let direct: (html: String, text: String)?
+                do { direct = try await HTMLText.fetch(j.url) } catch { directError = error; direct = nil }
+                if let r = direct {
                     let html = r.html, text = r.text
                     let trip = j.trip
                     let found = await Task.detached(priority: .userInitiated) { ApproachParser.parseKanachu(text, html: html, trip: trip) }.value
@@ -113,6 +165,10 @@ final class BoardModel: ObservableObject {
                         }
                         return Result(key: k, text: debug, found: found)
                     }
+                }
+                // 取り消されたときは、WebViewで読み直しても同じなのでやめる
+                if let e = directError, reason(e) == "読み込みが取り消されました" || Task.isCancelled {
+                    return Result(key: k, text: nil, found: [], error: reason(e))
                 }
                 // 読めなかったときだけWebViewで読み直す
                 let text = try await PageTextFetcher().fetchText(j.url, markers: ApproachParser.kanachuMarkers)
@@ -127,7 +183,7 @@ final class BoardModel: ObservableObject {
                 return Result(key: k, text: text, found: found)
             }
         } catch {
-            return Result(key: k, text: nil, found: [], error: error.localizedDescription)
+            return Result(key: k, text: nil, found: [], error: reason(error))
         }
     }
 }
@@ -645,7 +701,7 @@ struct UpdatedLine: View {
         HStack(spacing: 6) {
             if loading { ProgressView().controlSize(.mini) }
             if let t = updatedAt {
-                Text("\(hm(t)) に更新" + ((!loading && seconds != nil) ? String(format: "（%.1f秒）", seconds!) : ""))
+                Text("\(hm(t)) に更新" + ((!loading && seconds != nil) ? String(format: "（%.1f秒）", seconds!) : "") + "・版 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")")
             }
             Spacer()
             Text("1分ごとに読み直します")
